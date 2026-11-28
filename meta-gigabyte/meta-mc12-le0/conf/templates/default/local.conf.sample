@@ -29,6 +29,9 @@ CONF_VERSION = "2"
 
 # Shared caches outside the per-machine build tree. Defaults to build/cache;
 # override CACHE_ROOT in local.conf to share across checkouts or hosts.
+# For multiple checkouts/build trees, uncomment the login-home cache
+# (use an absolute path when the build wrapper remaps HOME):
+#CACHE_ROOT ?= "${HOME}/.cache/bitbake"
 CACHE_ROOT ?= "${TOPDIR}/../cache"
 DL_DIR ?= "${CACHE_ROOT}/downloads"
 SSTATE_DIR ?= "${CACHE_ROOT}/sstate"
@@ -41,7 +44,9 @@ BB_SIGNATURE_HANDLER = "OEEquivHash"
 BB_NUMBER_THREADS ?= "12"
 PARALLEL_MAKE ?= "-j 12 -l 16"
 
-# Compiler cache (shared across builds outside TMPDIR).
+# Compiler cache (shared across builds outside TMPDIR). This follows
+# CACHE_ROOT; for the conventional Linux location use:
+#CCACHE_TOP_DIR ?= "${HOME}/.cache/ccache"
 INHERIT += "ccache"
 CCACHE_TOP_DIR ?= "${CACHE_ROOT}/ccache"
 CCACHE_NATIVE_RECIPES_ALLOWED = "nodejs-native llvm-native"
