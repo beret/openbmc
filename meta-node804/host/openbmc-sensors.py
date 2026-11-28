@@ -58,7 +58,7 @@ Config keys:
   hba_controller: storcli controller id          # default /c0
   sysfs_root: sysfs mount                        # default /sys; containers/tests only
   interval: seconds between pushes               # default 30, keep below 90
-  standby_temp: C sent when all HDDs are asleep   # default 30
+  standby_temp: C sent when all HDDs are asleep   # default 0
 
 Redfish and IPMI have separate user/password fields in the same 0600 config
 file. There are no separate password files. Leave the credentials empty for
@@ -105,7 +105,7 @@ DEFAULT_CONFIG = {
     "hba_controller": "/c0",
     "sysfs_root": "/sys",
     "interval": 30,
-    "standby_temp": 30,
+    "standby_temp": 0,
 }
 NVME_SENSOR = 0xE0
 HDD_SENSOR = 0xE1
