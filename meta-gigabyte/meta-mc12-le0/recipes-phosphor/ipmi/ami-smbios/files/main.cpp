@@ -37,6 +37,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <utility>
@@ -80,6 +81,14 @@ constexpr uint8_t opRedfishPost = 0x52;
 constexpr uint8_t opSetWriteProtect = 0x24;
 constexpr uint8_t opShmAddrQuery = 0x0A;
 constexpr uint8_t opGetShmAddr = 0x50;
+constexpr uint8_t opBmcEvent = 0x0D;
+constexpr uint8_t opShmDataReq = 0x0C;
+
+// Stock _SetShmDataReq_ walks 38 slots of 0x100 bytes in the shared window
+// and writes 6 at slot+0 as the done marker, for every slot.
+constexpr size_t shmSlotCount = 38;
+constexpr size_t shmSlotBytes = 0x100;
+constexpr uint32_t shmSlotDone = 6;
 
 // The host-push window is a live device that the host may keep writing while
 // we read; the driver maps it with pgprot_noncached.
@@ -418,6 +427,119 @@ void enableHostPushPath()
     }
 }
 
+bool ackWindowSlots()
+{
+    const int fd = openMemDevice();
+    if (fd < 0)
+    {
+        return false;
+    }
+    const size_t span = shmSlotCount * shmSlotBytes;
+    void* map = ::mmap(nullptr, span, PROT_READ | PROT_WRITE, MAP_SHARED, fd,
+                       shmWindowPhys);
+    if (map == MAP_FAILED)
+    {
+        ::close(fd);
+        return false;
+    }
+    volatile uint8_t* base = static_cast<volatile uint8_t*>(map);
+    for (size_t i = 0; i < shmSlotCount; ++i)
+    {
+        volatile uint32_t* slot =
+            reinterpret_cast<volatile uint32_t*>(base + i * shmSlotBytes);
+        slot[0] = shmSlotDone;
+    }
+    ::munmap(map, span);
+    ::close(fd);
+    return true;
+}
+
+void logDiagnostic(ipmi::Iana iana, uint8_t cmd,
+                   const std::vector<uint8_t>& body, ipmi::Cc cc)
+{
+    static const bool enabled = std::getenv("MC12_SMBIOS_DIAG") != nullptr;
+    if (!enabled || iana != ianaInventory || body.empty())
+    {
+        return;
+    }
+    const uint8_t op = body[0];
+    if (op != opShmAddrQuery && op != 0x0D && op != opShmDataReq &&
+        op != opGetShmAddr && op != opRedfishPost &&
+        op != opSetWriteProtect && op != opSmbiosTransfer &&
+        op != opSmbiosTransferAlt)
+    {
+        return;
+    }
+
+    // Read only a bounded prefix; log counts and anchor offsets, never data.
+    constexpr size_t sampleBytes = 64 * 1024;
+    size_t nonzero = 0;
+    int sm = -1;
+    int sm3 = -1;
+    int dmi = -1;
+    HostWindowMap& window = hostWindowMap();
+    if (window.base == MAP_FAILED)
+    {
+        lg2::error("ami-smbios diag: shared window unavailable");
+    }
+    else
+    {
+        const volatile uint8_t* data = window.base;
+        uint64_t rolling = 0;
+        for (size_t i = 0; i < sampleBytes; ++i)
+        {
+            const uint8_t byte = data[i];
+            nonzero += byte != 0;
+            rolling = (rolling << 8) | byte;
+            if (i >= 3 && sm < 0 &&
+                (rolling & 0xffffffffULL) == 0x5f534d5fULL)
+            {
+                sm = static_cast<int>(i - 3);
+            }
+            if (i >= 4 && sm3 < 0 &&
+                (rolling & 0xffffffffffULL) == 0x5f534d335fULL)
+            {
+                sm3 = static_cast<int>(i - 4);
+            }
+            if (i >= 4 && dmi < 0 &&
+                (rolling & 0xffffffffffULL) == 0x5f444d495fULL)
+            {
+                dmi = static_cast<int>(i - 4);
+            }
+        }
+        lg2::info("ami-smbios diag: cmd={CMD} op={OP} cc={CC} "
+                  "nonzero={NONZERO} sm={SM} sm3={SM3} dmi={DMI}",
+                  "CMD", lg2::hex, cmd, "OP", lg2::hex, op, "CC", lg2::hex,
+                  cc, "NONZERO", nonzero, "SM", sm, "SM3", sm3, "DMI", dmi);
+    }
+
+    // Read-only SCU snapshot; no register is written. The node is created
+    // only when the diagnostic path actually runs.
+    const int fd = openMemDevice();
+    if (fd < 0)
+    {
+        lg2::error("ami-smbios diag: SCU read unavailable");
+        return;
+    }
+    void* map = ::mmap(nullptr, scuSpan, PROT_READ, MAP_SHARED, fd, scuBase);
+    ::close(fd);
+    if (map == MAP_FAILED)
+    {
+        lg2::error("ami-smbios diag: SCU map unavailable");
+        return;
+    }
+    const volatile uint32_t* registers = static_cast<volatile uint32_t*>(map);
+    lg2::info("ami-smbios diag: cmd={CMD} op={OP} scu2c={SCU2C} "
+              "scu40={SCU40} scu180={SCU180}",
+              "CMD", lg2::hex, cmd, "OP", lg2::hex, op,
+              "SCU2C", lg2::hex, static_cast<uint32_t>(registers[0x2c / 4]),
+              "SCU40", lg2::hex,
+              static_cast<uint32_t>(registers[scuOffCtrl40 / 4]),
+              "SCU180", lg2::hex,
+              static_cast<uint32_t>(registers[scuOffPcie180 / 4]));
+    ::munmap(map, scuSpan);
+}
+
 ipmi::RspType<std::vector<uint8_t>> handleAmiOemCommand(
     ipmi::message::Request::ptr request, const std::vector<uint8_t>& body)
 {
@@ -500,8 +622,12 @@ ipmi::RspType<std::vector<uint8_t>> handleAmiOemCommand(
     {
         const uint8_t op = body[0];
         std::vector<uint8_t> stock;
-        if (op == opShmAddrQuery || (op == opGetShmAddr && body.size() >= 6))
+        if (op == opShmAddrQuery)
         {
+            lg2::info("ami-smbios: GetShmAddr reply CC=0x00 cmd={CMD} "
+                      "op={OP}",
+                      "CMD", lg2::hex, cmd, "OP", lg2::hex, op);
+
             // _GetShmAddr_ re-asserts the write path before answering.
             if (!endisShareMemory(true))
             {
@@ -512,14 +638,52 @@ ipmi::RspType<std::vector<uint8_t>> handleAmiOemCommand(
                      static_cast<uint8_t>(shmWindowPhys >> 16),
                      static_cast<uint8_t>(shmWindowPhys >> 24), 0x01};
         }
+        else if (op == opGetShmAddr)
+        {
+            // Stock _SetShmBiosSetupReady_ (cmd 0x20) and
+            // _GetShmBiosSetupReady_ (cmd 0x21) answer with no data and have
+            // no side effects. The window address belongs to op 0x0A only.
+            reply.clear();
+        }
         else if (op == opSetWriteProtect && body.size() >= 2)
         {
-            // body[1] 0 opens the window, 1 closes it. The reply stays an echo.
+            // body[1] 0 opens the window, 1 closes it; stock succeeds with
+            // no reply data.
             const bool enable = (body[1] == 0x00);
             if (!endisShareMemory(enable))
             {
                 lg2::error("ami-smbios: cannot toggle the host write path");
             }
+            reply.clear();
+        }
+        else if (op == opShmDataReq)
+        {
+            // Stock _SetShmDataReq_ acknowledges every slot in the shared
+            // window with the done marker and succeeds with no reply data.
+            // Without it the BIOS retries the whole exchange about every
+            // 40 seconds.
+            if (ackWindowSlots())
+            {
+                lg2::info("ami-smbios: window slots acknowledged");
+            }
+            else
+            {
+                lg2::error("ami-smbios: cannot acknowledge window slots");
+            }
+            reply.clear();
+        }
+        else if (op == opBmcEvent && cmd == cmdAmiAllocateMemory)
+        {
+            // Stock _SetBmcEvent_ accepts one data byte and succeeds with no
+            // data; 0x0E is a no-op event on this BIOS.
+            reply.clear();
+        }
+        else if (op == opBmcEvent && body.size() == 1)
+        {
+            // Stock _GetBmcEvent_ answers a four-byte LE event bitmap after
+            // the IANA and the BIOS tests bit 7 of the first byte. The crash
+            // dump is off on this board, so stock's bitmap reads zero.
+            reply = {0x00, 0x00, 0x00, 0x00};
         }
         else if ((op == opSmbiosTransfer || op == opSmbiosTransferAlt) &&
                  body.size() >= 5)
@@ -539,6 +703,7 @@ ipmi::RspType<std::vector<uint8_t>> handleAmiOemCommand(
         }
     }
 
+    logDiagnostic(iana, cmd, body, ipmi::ccSuccess);
     return ipmi::responseSuccess(reply);
 }
 
