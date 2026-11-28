@@ -1,0 +1,196 @@
+From 97d35a19b4ca6a47035006d0d52669ad07b5917b Mon Sep 17 00:00:00 2001
+From: Oh My Pi <omp@localhost>
+Date: Sat, 28 Nov 2026 12:05:51 -0700
+Subject: [PATCH] storagehandler: preserve SEL context and log it
+
+The Add SEL Entry handler discarded the host's sensor type, sensor
+number, and event type, and only logged the generic SELCreated error.
+For sensors absent from the BMC inventory, the IPMI SEL record was
+rebuilt as sensorType=0, sensorNum=0xFF, eventType=0, so ipmitool
+showed "Reserved" instead of the event. Redfish showed only
+xyz.openbmc_project.Logging.SEL.Error.Created.
+
+Create the log entry directly with the host's fields in AdditionalData
+and a human-readable Message. Teach the SEL reconstruction to fall back
+to SENSOR_TYPE/SENSOR_NUMBER/EVENT_TYPE when SENSOR_PATH does not match
+the BMC inventory.
+
+This is a generic phosphor-host-ipmid gap; board layers can carry it
+until upstreamed.
+
+Upstream-Status: Pending
+
+Agent/generator: Oh My Pi harness, model opencode-go/deepseek-v4.1-flash.
+---
+diff --git a/selutility.cpp b/selutility.cpp
+index 7010bee..e5188b4 100644
+--- a/selutility.cpp
++++ b/selutility.cpp
+@@ -44,6 +44,9 @@ constexpr auto strGenerateId = "GENERATOR_ID";
+ constexpr auto strRecordType = "RECORD_TYPE";
+ constexpr auto strSensorData = "SENSOR_DATA";
+ constexpr auto strSensorPath = "SENSOR_PATH";
++constexpr auto strSensorType = "SENSOR_TYPE";
++constexpr auto strSensorNumber = "SENSOR_NUMBER";
++constexpr auto strEventType = "EVENT_TYPE";
+ 
+ } // namespace
+ 
+@@ -144,6 +147,38 @@ void constructSEL(uint8_t recordType, std::chrono::milliseconds timestamp,
+         record.event.eventRecord.eventType =
+             assert | sensorIter->second.eventReadingType;
+     }
++    else
++    {
++        // The host can add SEL records for sensors that are not in the BMC
++        // inventory. Preserve the host's sensor type/number and event type so
++        // the record can still be decoded instead of showing as "Reserved".
++        auto typeIter = data.find(strSensorType);
++        if (typeIter != data.end())
++        {
++            record.event.eventRecord.sensorType =
++                static_cast<uint8_t>(convert(typeIter->second));
++        }
++
++        auto numberIter = data.find(strSensorNumber);
++        if (numberIter != data.end())
++        {
++            record.event.eventRecord.sensorNum =
++                static_cast<uint8_t>(convert(numberIter->second));
++        }
++
++        auto eventTypeIter = data.find(strEventType);
++        if (eventTypeIter != data.end())
++        {
++            uint8_t assert = assertEvent;
++            auto eventDir = data.find(strEventDir);
++            if (eventDir != data.end() && convert(eventDir->second) == 0)
++            {
++                assert = deassertEvent;
++            }
++            record.event.eventRecord.eventType =
++                assert | static_cast<uint8_t>(convert(eventTypeIter->second));
++        }
++    }
+     record.event.eventRecord.recordType = recordType;
+     record.event.eventRecord.timeStamp = static_cast<uint32_t>(
+         std::chrono::duration_cast<std::chrono::seconds>(timestamp).count());
+diff --git a/storagehandler.cpp b/storagehandler.cpp
+index a139aa6..12c9744 100644
+--- a/storagehandler.cpp
++++ b/storagehandler.cpp
+@@ -17,13 +17,13 @@
+ #include <phosphor-logging/lg2.hpp>
+ #include <sdbusplus/server.hpp>
+ #include <xyz/openbmc_project/Common/error.hpp>
+-#include <xyz/openbmc_project/Logging/SEL/error.hpp>
+ 
+ #include <algorithm>
+ #include <chrono>
+ #include <cstdio>
+ #include <cstring>
+ #include <filesystem>
++#include <map>
+ #include <optional>
+ #include <string>
+ #include <variant>
+@@ -57,9 +57,6 @@ using InternalFailure =
+     sdbusplus::error::xyz::openbmc_project::common::InternalFailure;
+ using namespace phosphor::logging;
+ using namespace ipmi::fru;
+-using namespace xyz::openbmc_project::logging::sel;
+-using SELCreated =
+-    sdbusplus::error::xyz::openbmc_project::logging::sel::Created;
+ 
+ using SELRecordID = uint16_t;
+ using SELEntry = ipmi::sel::SELEventRecordFormat;
+@@ -658,11 +655,11 @@ ipmi::RspType<uint16_t> ipmiStorageReserveSel()
+  */
+ ipmi::RspType<uint16_t // recordID of the Added SEL entry
+               >
+-    ipmiStorageAddSEL(uint16_t recordID, uint8_t recordType,
++    ipmiStorageAddSEL(ipmi::Context::ptr ctx, uint16_t recordID,
++                      uint8_t recordType,
+                       [[maybe_unused]] uint32_t timeStamp, uint16_t generatorID,
+-                      [[maybe_unused]] uint8_t evmRev,
+-                      [[maybe_unused]] uint8_t sensorType, uint8_t sensorNumber,
+-                      uint8_t eventDir,
++                      [[maybe_unused]] uint8_t evmRev, uint8_t sensorType,
++                      uint8_t sensorNumber, uint8_t eventDir,
+                       std::array<uint8_t, eventDataSize> eventData)
+ {
+     std::string objpath;
+@@ -686,12 +683,68 @@ ipmi::RspType<uint16_t // recordID of the Added SEL entry
+         auto selDataStr = ipmi::sel::toHexStr(eventData);
+ 
+         bool assert = (eventDir & 0x80) ? false : true;
++        auto eventType = static_cast<uint8_t>(eventDir & 0x7F);
++
++        // The phosphor-logging Message is what Redfish displays, so put the
++        // fields that survive into it. The IPMI SEL itself is rebuilt from
++        // AdditionalData by selutility.cpp.
++        std::string sensorName =
++            "unknown sensor " + std::to_string(sensorNumber);
++        if (!objpath.empty())
++        {
++            auto slash = objpath.find_last_of('/');
++            sensorName =
++                objpath.substr(slash == std::string::npos ? 0 : slash + 1);
++        }
++
++        std::string message =
++            std::string{"SEL: "} + sensorName +
++            (assert ? " asserted" : " deasserted") +
++            ", sensorType=" + std::to_string(sensorType) +
++            ", sensorNumber=" + std::to_string(sensorNumber) +
++            ", eventType=" + std::to_string(eventType) +
++            ", data=" + selDataStr +
++            ", generatorID=" + std::to_string(generatorID);
++
++        std::map<std::string, std::string> additionalData{
++            {"RECORD_TYPE", std::to_string(recordType)},
++            {"GENERATOR_ID", std::to_string(generatorID)},
++            {"SENSOR_DATA", selDataStr},
++            {"EVENT_DIR", assert ? "1" : "0"},
++            {"SENSOR_PATH", objpath},
++            {"SENSOR_TYPE", std::to_string(sensorType)},
++            {"SENSOR_NUMBER", std::to_string(sensorNumber)},
++            {"EVENT_TYPE", std::to_string(eventType)},
++        };
++
++        std::string severity =
++            "xyz.openbmc_project.Logging.Entry.Level.Informational";
++
++        boost::system::error_code ec;
++        sdbusplus::object_path entryPath =
++            ipmi::callDbusMethod<sdbusplus::object_path>(
++                ctx, ec, "xyz.openbmc_project.Logging",
++                "/xyz/openbmc_project/logging",
++                "xyz.openbmc_project.Logging.Create", "Create", message,
++                severity, additionalData);
++        if (ec)
++        {
++            lg2::error("Failed to create SEL log entry: {ERROR}", "ERROR",
++                       ec.message());
++            return ipmi::responseUnspecifiedError();
++        }
+ 
+-        recordID = report<SELCreated>(
+-            Created::RECORD_TYPE(recordType),
+-            Created::GENERATOR_ID(generatorID),
+-            Created::SENSOR_DATA(selDataStr.c_str()),
+-            Created::EVENT_DIR(assert), Created::SENSOR_PATH(objpath.c_str()));
++        std::string entryPathStr = entryPath;
++        try
++        {
++            recordID = getLoggingId(entryPathStr);
++        }
++        catch (const std::exception& e)
++        {
++            lg2::error("Invalid SEL log entry path: {PATH}: {ERROR}", "PATH",
++                       entryPathStr, "ERROR", e.what());
++            return ipmi::responseUnspecifiedError();
++        }
+     }
+ #ifdef OPEN_POWER_SUPPORT
+     else if (recordType == procedureType)
