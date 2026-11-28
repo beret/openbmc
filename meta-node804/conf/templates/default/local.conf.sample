@@ -27,10 +27,9 @@ BB_DISKMON_DIRS = "\
     HALT,/tmp,10M,1K"
 CONF_VERSION = "2"
 
-# Shared caches outside the per-machine build tree. Resolve the login home via
-# pwd because obmc-build remaps HOME for isolation; XDG_CACHE_HOME still wins.
-# Override CACHE_ROOT in local.conf to use a different cache root.
-CACHE_ROOT ?= "${@os.path.join(os.environ.get('XDG_CACHE_HOME') or os.path.join(__import__('pwd').getpwuid(os.getuid()).pw_dir, '.cache'), 'bitbake')}"
+# Shared caches outside the per-machine build tree. Defaults to build/cache;
+# override CACHE_ROOT in local.conf to share across checkouts or hosts.
+CACHE_ROOT ?= "${TOPDIR}/../cache"
 DL_DIR ?= "${CACHE_ROOT}/downloads"
 SSTATE_DIR ?= "${CACHE_ROOT}/sstate"
 BB_HASHSERVE_DB_DIR ?= "${SSTATE_DIR}"
