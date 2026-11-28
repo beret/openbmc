@@ -605,7 +605,10 @@ void captureDataset(ipmi::Iana iana, const std::vector<uint8_t>& body)
         const uint32_t len = rdLe32(body.data() + 1);
         const uint8_t zip = body[5];
         const std::string url = captureText(body.data() + 6, body.size() - 6);
-        const size_t take = std::min<size_t>(len, 64 * 1024);
+        // The declared length is 1 in practice while a payload sits behind
+        // it; keep the 32 KiB floor the earlier probe used.
+        const size_t take =
+            std::min<size_t>(std::max<size_t>(len, 0x8000), 1024 * 1024);
         std::snprintf(path, sizeof(path), "/tmp/ami-dataset-%u.bin", counter);
         writeCaptureFile(path, win.base, take);
         std::snprintf(line, sizeof(line),
@@ -615,24 +618,139 @@ void captureDataset(ipmi::Iana iana, const std::vector<uint8_t>& body)
     }
     else if (op == opShmDataReq)
     {
-        // Slot 0x25 holds the lite-REST request header; the request itself
-        // lives at window offset 0x10000.
+        // Slot 0x25 descriptor: method at +0x0c, three validated descriptor
+        // bytes at +0x0d..+0x0f, URL length at +0x10, selector length at
+        // +0x11, total data length (LE32) at +0x14. Data starts at 0x10000.
         const uint8_t* slot = win.base + 0x2500;
         const unsigned method = slot[0x0c];
+        const unsigned d1 = slot[0x0d];
+        const unsigned d2 = slot[0x0e];
+        const unsigned d3 = slot[0x0f];
         const unsigned urlLen = slot[0x10];
-        const unsigned idLen = slot[0x11];
+        const unsigned selLen = slot[0x11];
         const uint32_t dataLen = rdLe32(slot + 0x14);
-        const std::string url = captureText(win.base + 0x10000, 128);
+        const uint32_t state0 = rdLe32(slot);
+        const uint32_t state8 = rdLe32(slot + 8);
+        const uint8_t* data = win.base + 0x10000;
+        const std::string url = captureText(data, std::min(urlLen, 255U));
+        const std::string selector =
+            captureText(data + urlLen, std::min(selLen, 255U));
+        const size_t bodyOff = static_cast<size_t>(urlLen) + selLen;
+        size_t bodyLen = dataLen > bodyOff ? dataLen - bodyOff : 0;
+        bodyLen = std::min<size_t>(bodyLen, 0x8000);
+
         std::snprintf(path, sizeof(path), "/tmp/ami-slots-%u.bin", counter);
         writeCaptureFile(path, win.base, 0x2600);
-        std::snprintf(path, sizeof(path), "/tmp/ami-rest-%u.bin", counter);
-        writeCaptureFile(path, win.base + 0x10000, 0x400);
+        std::snprintf(path, sizeof(path), "/tmp/ami-window-%u.bin", counter);
+        writeCaptureFile(path, data, 0x8000);
+        if (bodyLen > 0)
+        {
+            std::snprintf(path, sizeof(path), "/tmp/ami-body-%u.bin", counter);
+            writeCaptureFile(path, data + bodyOff, bodyLen);
+        }
         std::snprintf(line, sizeof(line),
-                      "0x0c #%u method=%u urlLen=%u idLen=%u dataLen=%u "
-                      "url=%s\n",
-                      counter, method, urlLen, idLen, dataLen, url.c_str());
+                      "0x0c #%u method=%u d1=%u d2=%u d3=%u urlLen=%u "
+                      "selLen=%u dataLen=%u slot0=%u slot8=%u url=%s sel=%s "
+                      "bodyLen=%zu\n",
+                      counter, method, d1, d2, d3, urlLen, selLen, dataLen,
+                      state0, state8, url.c_str(), selector.c_str(), bodyLen);
         appendCaptureLog(line);
     }
+}
+
+// Minimal GET-only answer for the BIOS lite-REST channel, bring-up gated by
+// MC12_LITE_REST. The BIOS polls slot+0 for 6 and reads the response length at
+// slot+0x14; GET bodies are read from 0x10000, non-GET bodies are discarded.
+void serveLiteRest()
+{
+    static const bool enabled = std::getenv("MC12_LITE_REST") != nullptr;
+    if (!enabled)
+    {
+        return;
+    }
+    const int fd = openMemDevice();
+    if (fd < 0)
+    {
+        return;
+    }
+    constexpr size_t mapBytes = 0x20000;
+    void* map = ::mmap(nullptr, mapBytes, PROT_READ | PROT_WRITE, MAP_SHARED,
+                       fd, shmWindowPhys);
+    ::close(fd);
+    if (map == MAP_FAILED)
+    {
+        lg2::error("ami-smbios: lite-REST window map failed");
+        return;
+    }
+    uint8_t* base = static_cast<uint8_t*>(map);
+    uint8_t* slot = base + 0x2500;
+    const unsigned method = slot[0x0c];
+    const unsigned urlLen = slot[0x10];
+    const unsigned selLen = slot[0x11];
+    if (urlLen == 0 || urlLen > 255 || selLen > 255)
+    {
+        ::munmap(map, mapBytes);
+        return;
+    }
+    const std::string url(reinterpret_cast<const char*>(base + 0x10000),
+                          urlLen);
+
+    std::string body;
+    if (method == 0)
+    {
+        if (url == "/redfish/v1/")
+        {
+            body = R"({"@odata.id":"/redfish/v1/","Id":"RootService",)"
+                   R"("Name":"Root Service","RedfishVersion":"1.7.0",)"
+                   R"("UUID":"00000000-0000-0000-0000-000000000000",)"
+                   R"("Systems":{"@odata.id":"/redfish/v1/Systems"},)"
+                   R"("Chassis":{"@odata.id":"/redfish/v1/Chassis"},)"
+                   R"("Links":{"Sessions":{"@odata.id":)"
+                   R"("/redfish/v1/SessionService/Sessions"}}})";
+        }
+        else if (url == "/redfish/v1/Systems/Self")
+        {
+            body = R"({"@odata.id":"/redfish/v1/Systems/Self","Id":"Self",)"
+                   R"("Name":"System","BiosVersion":"F21",)"
+                   R"("Boot":{"BootSourceOverrideEnabled":"Disabled",)"
+                   R"("BootSourceOverrideTarget":"None"},)"
+                   R"("Links":{"Chassis":[{"@odata.id":)"
+                   R"("/redfish/v1/Chassis/Self"}]}})";
+        }
+        else if (url == "/redfish/v1/Systems/Self/BootOptions")
+        {
+            body = R"({"@odata.id":"/redfish/v1/Systems/Self/BootOptions",)"
+                   R"("Name":"Boot Options","Members@odata.count":0,)"
+                   R"("Members":[]})";
+        }
+        else
+        {
+            body = R"({"@odata.id":")" + url + R"("})";
+        }
+        std::memcpy(base + 0x10000, body.data(), body.size());
+        slot[0x10] = 0;
+        slot[0x11] = 0;
+        const uint32_t n = static_cast<uint32_t>(body.size());
+        slot[0x14] = static_cast<uint8_t>(n);
+        slot[0x15] = static_cast<uint8_t>(n >> 8);
+        slot[0x16] = static_cast<uint8_t>(n >> 16);
+        slot[0x17] = static_cast<uint8_t>(n >> 24);
+    }
+    else
+    {
+        // POST/PATCH: accept with an empty response body.
+        slot[0x14] = 0;
+        slot[0x15] = 0;
+        slot[0x16] = 0;
+        slot[0x17] = 0;
+    }
+
+    char line[320];
+    std::snprintf(line, sizeof(line),
+                  "lite-rest method=%u url=%s selLen=%u respLen=%zu\n", method,
+                  url.c_str(), selLen, body.size());
+    appendCaptureLog(line);
+    ::munmap(map, mapBytes);
 }
 
 ipmi::RspType<std::vector<uint8_t>> handleAmiOemCommand(
@@ -759,6 +877,7 @@ ipmi::RspType<std::vector<uint8_t>> handleAmiOemCommand(
             // window with the done marker and succeeds with no reply data.
             // Without it the BIOS retries the whole exchange about every
             // 40 seconds.
+            serveLiteRest();
             if (ackWindowSlots())
             {
                 lg2::info("ami-smbios: window slots acknowledged");
