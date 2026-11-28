@@ -14,6 +14,7 @@ SRC_URI = " \
     file://host-if-gadget-setup.sh \
     file://host-if-gadget.service \
     file://70-usb-host-if.network \
+    file://00-bmc-usb0.network.d/70-usb-host-if.conf \
     "
 
 S = "${UNPACKDIR}"
@@ -37,6 +38,13 @@ do_install() {
     install -d ${D}${systemd_unitdir}/network
     install -m 0644 ${UNPACKDIR}/70-usb-host-if.network \
         ${D}${systemd_unitdir}/network/
+
+    # Override the DHCP request from 00-bmc-usb0.network, which sorts first.
+    install -d ${D}${systemd_unitdir}/network/00-bmc-usb0.network.d
+    install -m 0644 \
+        ${UNPACKDIR}/00-bmc-usb0.network.d/70-usb-host-if.conf \
+        ${D}${systemd_unitdir}/network/00-bmc-usb0.network.d/
 }
 
 FILES:${PN} += "${systemd_unitdir}/network/70-usb-host-if.network"
+FILES:${PN} += "${systemd_unitdir}/network/00-bmc-usb0.network.d/70-usb-host-if.conf"

@@ -18,7 +18,10 @@ set -eu
 
 GADGET_NAME=host-if
 GADGET=/sys/kernel/config/usb_gadget/$GADGET_NAME
-IFACE=usb0
+# f_rndis' ifname attribute only accepts a %d template; a literal name is
+# rejected with EINVAL. usb%d resolves to usb0, which is what the .network
+# files match.
+IFACE=usb%d
 
 # One UDC port per gadget. Port 1 is the network function; the KVM owns the
 # other port, so do not fall back to it.
@@ -29,10 +32,12 @@ log()
     echo "host-if-gadget: $*"
 }
 
-# systemd runs this with "stop" from ExecStop.
+# systemd runs this with "stop" from ExecStop. UDC always ends in a newline,
+# so -s is true even when unbound; test the trimmed value instead, or the
+# unbind write fails on an already-free port.
 if [ "${1:-}" = "stop" ]; then
-    if [ -s "$GADGET/UDC" ]; then
-        echo "" > "$GADGET/UDC"
+    if [ -n "$(cat "$GADGET/UDC" 2>/dev/null || true)" ]; then
+        printf '\n' > "$GADGET/UDC"
     fi
     exit 0
 fi
@@ -47,7 +52,7 @@ fi
 }
 
 # A bound gadget cannot be reconfigured and needs no further setup.
-if [ -s "$GADGET/UDC" ]; then
+if [ -n "$(cat "$GADGET/UDC" 2>/dev/null || true)" ]; then
     log "already bound to $(cat "$GADGET/UDC")"
     exit 0
 fi
@@ -80,7 +85,7 @@ echo 250 > configs/c.1/MaxPower
 
 echo 02:00:00:00:01:01 > functions/rndis.usb0/dev_addr
 echo 02:00:00:00:01:02 > functions/rndis.usb0/host_addr
-# Pin the netdev name so 70-usb-host-if.network always matches it.
+# Pin the netdev name so the usb0 network files always match it.
 echo "$IFACE" > functions/rndis.usb0/ifname
 
 if [ ! -L configs/c.1/rndis.usb0 ]; then
