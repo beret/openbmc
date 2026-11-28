@@ -204,13 +204,22 @@ std::vector<MemoryDevice> readMemoryDevices(const std::string& path)
             }
 
             const uint16_t size = rd16(body, off + 0x0c);
-            if (size != 0)
+            if (size != 0 && size != 0xffff)
             {
+                // Type 17 Size: 0x0000 is an empty slot and 0xffff means the
+                // size is unknown. 0x7fff selects the extended size at 0x1c
+                // (MiB, or GiB when bit 31 is set); otherwise bit 15 marks
+                // KiB and a clear bit 15 means MiB. This BIOS reports every
+                // populated slot as 0x7fff with the MiB count in the
+                // extended field.
                 uint32_t capacityMiB = size;
-                if (size == 0xffff)
+                if (size == 0x7fff)
                 {
-                    // Extended size, in MiB.
-                    capacityMiB = rd32(body, off + 0x1c) & 0x7fffffffU;
+                    const uint32_t extended = rd32(body, off + 0x1c);
+                    capacityMiB =
+                        (extended & 0x80000000U) != 0
+                            ? (extended & 0x7fffffffU) * 1024U
+                            : (extended & 0x7fffffffU);
                 }
                 else if ((size & 0x8000) != 0)
                 {
