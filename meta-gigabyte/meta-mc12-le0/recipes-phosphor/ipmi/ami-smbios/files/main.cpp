@@ -37,9 +37,11 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -540,6 +542,99 @@ void logDiagnostic(ipmi::Iana iana, uint8_t cmd,
     ::munmap(map, scuSpan);
 }
 
+// --- bring-up dataset capture ----------------------------------------------
+//
+// MC12_DATASET_DIAG=1 dumps what the BIOS places in the shared window for the
+// two dataset channels, without changing any reply:
+//   0x52: the pushed dataset (LE32 length, compression byte, URL)
+//   0x0C: the slot table and the lite-REST window header (slot 0x25)
+// Files are bounded and stay in /tmp; this is a bring-up instrument.
+void appendCaptureLog(const char* text)
+{
+    const int fd = ::open("/tmp/ami-dataset.log",
+                          O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
+    if (fd < 0)
+    {
+        return;
+    }
+    (void)::write(fd, text, std::strlen(text));
+    ::close(fd);
+}
+
+void writeCaptureFile(const char* path, const uint8_t* data, size_t len)
+{
+    const int fd = ::open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (fd < 0)
+    {
+        return;
+    }
+    (void)::write(fd, data, len);
+    ::close(fd);
+}
+
+std::string captureText(const uint8_t* data, size_t max)
+{
+    std::string out;
+    for (size_t i = 0; i < max && data[i] != 0; ++i)
+    {
+        const char c = static_cast<char>(data[i]);
+        out += (c >= 0x20 && c < 0x7f) ? c : '.';
+    }
+    return out;
+}
+
+void captureDataset(ipmi::Iana iana, const std::vector<uint8_t>& body)
+{
+    static const bool enabled = std::getenv("MC12_DATASET_DIAG") != nullptr;
+    if (!enabled || iana != ianaInventory || body.empty())
+    {
+        return;
+    }
+    HostWindowMap& win = hostWindowMap();
+    if (win.base == MAP_FAILED)
+    {
+        return;
+    }
+    static unsigned counter = 0;
+    const uint8_t op = body[0];
+    char path[64];
+    char line[320];
+    ++counter;
+    if (op == opRedfishPost && body.size() >= 6)
+    {
+        const uint32_t len = rdLe32(body.data() + 1);
+        const uint8_t zip = body[5];
+        const std::string url = captureText(body.data() + 6, body.size() - 6);
+        const size_t take = std::min<size_t>(len, 64 * 1024);
+        std::snprintf(path, sizeof(path), "/tmp/ami-dataset-%u.bin", counter);
+        writeCaptureFile(path, win.base, take);
+        std::snprintf(line, sizeof(line),
+                      "0x52 #%u len=%u zip=%u url=%s take=%zu\n", counter, len,
+                      static_cast<unsigned>(zip), url.c_str(), take);
+        appendCaptureLog(line);
+    }
+    else if (op == opShmDataReq)
+    {
+        // Slot 0x25 holds the lite-REST request header; the request itself
+        // lives at window offset 0x10000.
+        const uint8_t* slot = win.base + 0x2500;
+        const unsigned method = slot[0x0c];
+        const unsigned urlLen = slot[0x10];
+        const unsigned idLen = slot[0x11];
+        const uint32_t dataLen = rdLe32(slot + 0x14);
+        const std::string url = captureText(win.base + 0x10000, 128);
+        std::snprintf(path, sizeof(path), "/tmp/ami-slots-%u.bin", counter);
+        writeCaptureFile(path, win.base, 0x2600);
+        std::snprintf(path, sizeof(path), "/tmp/ami-rest-%u.bin", counter);
+        writeCaptureFile(path, win.base + 0x10000, 0x400);
+        std::snprintf(line, sizeof(line),
+                      "0x0c #%u method=%u urlLen=%u idLen=%u dataLen=%u "
+                      "url=%s\n",
+                      counter, method, urlLen, idLen, dataLen, url.c_str());
+        appendCaptureLog(line);
+    }
+}
+
 ipmi::RspType<std::vector<uint8_t>> handleAmiOemCommand(
     ipmi::message::Request::ptr request, const std::vector<uint8_t>& body)
 {
@@ -556,6 +651,8 @@ ipmi::RspType<std::vector<uint8_t>> handleAmiOemCommand(
         iana = static_cast<ipmi::Iana>(raw[0] | (raw[1] << 8) |
                                        (raw[2] << 16));
     }
+
+    captureDataset(iana, body);
 
     // The push is complete by the time it is announced, so publish from here.
     if (!body.empty() && iana == ianaInventory && body.size() >= 3 &&
