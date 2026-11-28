@@ -1,0 +1,80 @@
+Record the exact KCS request and response frames to /tmp/ami-kcs-reply.log
+during MC12-LE0 bring-up. Inert unless MC12_KCS_DIAG is set at runtime.
+
+Upstream-Status: Inappropriate [MC12-LE0 local bring-up diagnostic]
+--- a/src/cmd.cpp
++++ b/src/cmd.cpp
+@@ -10,6 +10,8 @@
+ 
+ #include <array>
+ #include <cstdio>
++#include <cstdlib>
++#include <ctime>
+ #include <format>
+ #include <map>
+ #include <span>
+@@ -18,6 +20,45 @@
+ #include <utility>
+ #include <variant>
+ #include <vector>
++
++namespace
++{
++
++// Bring-up reply capture: writes the exact KCS request and response frames
++// to a plain file, because journald on the AST2500 drops lines under a POST
++// burst. Off unless MC12_KCS_DIAG is set; nothing is filtered.
++void record(const char* tag, std::span<const uint8_t> bytes)
++{
++    static const bool enabled = [] {
++        const char* value = std::getenv("MC12_KCS_DIAG");
++        return value != nullptr && *value != '\0' && *value != '0';
++    }();
++    if (!enabled)
++    {
++        return;
++    }
++    std::FILE* file = std::fopen("/tmp/ami-kcs-reply.log", "a");
++    if (file == nullptr)
++    {
++        return;
++    }
++    std::timespec now{};
++    ::clock_gettime(CLOCK_REALTIME, &now);
++    std::tm local{};
++    ::localtime_r(&now.tv_sec, &local);
++    char stamp[40];
++    std::strftime(stamp, sizeof(stamp), "%Y-%m-%dT%H:%M:%S", &local);
++    std::fprintf(file, "%s.%03ld %s len=%zu bytes=[", stamp,
++                 now.tv_nsec / 1000000, tag, bytes.size());
++    for (const uint8_t byte : bytes)
++    {
++        std::fprintf(file, "%02X ", byte);
++    }
++    std::fprintf(file, "]\n");
++    std::fclose(file);
++}
++
++} // namespace
+ 
+ namespace kcsbridge
+ {
+@@ -63,6 +104,7 @@
+         buffer[2] = 0xff;
+     }
+     stdplus::fd::writeExact(kcs, out);
++    record("rsp", out);
+ }
+ 
+ void read(stdplus::Fd& kcs, bus_t& bus, slot_t& outstanding)
+@@ -86,6 +128,10 @@
+     auto m = bus.new_method_call("xyz.openbmc_project.Ipmi.Host",
+                                  "/xyz/openbmc_project/Ipmi",
+                                  "xyz.openbmc_project.Ipmi.Server", "execute");
++    char tag[40];
++    std::snprintf(tag, sizeof(tag), "req netfn=0x%02X cmd=0x%02X",
++                  in[0] >> 2, in[1]);
++    record(tag, in);
+     std::map<std::string, std::variant<int>> options;
+     // Based on the IPMI KCS spec Figure 9-1
+     uint8_t netfn = in[0] >> 2, lun = in[0] & 3, cmd = in[1];

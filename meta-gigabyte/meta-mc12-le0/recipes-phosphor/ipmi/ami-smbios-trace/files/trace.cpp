@@ -4,11 +4,11 @@
 //
 // This is not the SMBIOS transport provider. It is a pass-through filter for
 // bring-up images: it records every IPMI request (netfn, cmd, channel,
-// privilege and a bounded body) so unknown OEM commands and BIOS POST
-// sequences can still be captured without rebuilding the core provider.
-//
-// Bodies on NetFn App (users/sessions) and NetFn 0x32 cmd 0x5D (host-interface
-// credentials) are redacted. A filter sees requests only, not replies.
+// privilege and the full body) so unknown commands and BIOS POST sequences can
+// still be captured without rebuilding the core provider. Bodies are recorded
+// in full: this package ships only in the mc12-le0 bring-up profile, where
+// request/reply correlation matters more than redaction. A filter sees
+// requests only, not replies; the companion KCS patch records replies.
 //
 // journald on the AST2500 is slow and lossy under POST bursts, so the record
 // goes to /tmp/ami-ipmi-trace.log; read it with cat.
@@ -32,7 +32,6 @@ namespace
 {
 
 constexpr const char* tracePath = "/tmp/ami-ipmi-trace.log";
-constexpr size_t maxLoggedBody = 192;
 
 std::string toHex(uint32_t value, int width)
 {
@@ -76,37 +75,19 @@ void append(const std::string& line)
     ::close(fd);
 }
 
-bool redactBody(uint8_t netFn, uint8_t cmd)
+// Accepts both std::vector and ipmi::SecureBuffer.
+template <typename Container>
+std::string hexDump(const Container& data)
 {
-    if (netFn == ipmi::netFnApp)
-    {
-        return true;
-    }
-    if (netFn == ipmi::netFnOemTwo && cmd == 0x5D)
-    {
-        return true;
-    }
-    return false;
-}
-
-std::string hexDump(const std::vector<uint8_t>& data)
-{
-    const size_t shown = std::min(data.size(), maxLoggedBody);
     std::string out;
-    out.reserve(shown * 3 + 16);
+    out.reserve(data.size() * 3);
 
     char tmp[4];
-    for (size_t i = 0; i < shown; i++)
+    for (const auto& item : data)
     {
-        std::snprintf(tmp, sizeof(tmp), "%02X ",
-                      static_cast<unsigned>(data[i]));
+        const uint8_t byte = static_cast<uint8_t>(item);
+        std::snprintf(tmp, sizeof(tmp), "%02X ", static_cast<unsigned>(byte));
         out += tmp;
-    }
-    if (shown < data.size())
-    {
-        out += "... (";
-        out += std::to_string(data.size() - shown);
-        out += " more)";
     }
     return out;
 }
@@ -127,18 +108,9 @@ ipmi::Cc traceRequest(ipmi::message::Request::ptr request)
     line += " len=";
     line += std::to_string(request->payload.raw.size());
 
-    if (redactBody(ctx->netFn, ctx->cmd))
-    {
-        line += " body=<redacted>";
-    }
-    else
-    {
-        const std::vector<uint8_t> body(request->payload.raw.begin(),
-                                        request->payload.raw.end());
-        line += " body=[";
-        line += hexDump(body);
-        line += "]";
-    }
+    line += " body=[";
+    line += hexDump(request->payload.raw);
+    line += "]";
 
     append(line);
     return ipmi::ccSuccess;
