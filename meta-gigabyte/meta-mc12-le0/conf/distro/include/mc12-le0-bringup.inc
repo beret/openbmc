@@ -13,3 +13,11 @@
 
 DISTRO_FEATURES += "mc12-le0-bringup"
 DISTROOVERRIDES .= ":df-mc12-le0-bringup"
+
+# The host-facing stack (ami-smbios, dimm-inventory, host-if-gadget,
+# smbios-mdr) is validated on hardware and part of the default image now.
+# Only the diagnostic tracer stays opt-in: it records full request bodies and
+# is not meant for shipped images.
+IMAGE_INSTALL:append = " \
+    ami-smbios-trace \
+    "

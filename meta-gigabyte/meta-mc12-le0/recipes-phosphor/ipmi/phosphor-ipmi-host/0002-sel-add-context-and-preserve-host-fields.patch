@@ -22,10 +22,6 @@ Upstream-Status: Pending
 
 Agent/generator: Oh My Pi harness, model opencode-go/deepseek-v4.1-flash.
 ---
- selutility.cpp     | 35 ++++++++++++++++++++
- storagehandler.cpp | 79 ++++++++++++++++++++++++++++++++++++++--------
- 2 files changed, 101 insertions(+), 13 deletions(-)
-
 diff --git a/selutility.cpp b/selutility.cpp
 index 7010bee..e5188b4 100644
 --- a/selutility.cpp
@@ -80,7 +76,7 @@ index 7010bee..e5188b4 100644
      record.event.eventRecord.timeStamp = static_cast<uint32_t>(
          std::chrono::duration_cast<std::chrono::seconds>(timestamp).count());
 diff --git a/storagehandler.cpp b/storagehandler.cpp
-index a139aa6..6aa38e3 100644
+index a139aa6..12c9744 100644
 --- a/storagehandler.cpp
 +++ b/storagehandler.cpp
 @@ -17,13 +17,13 @@
@@ -184,19 +180,17 @@ index a139aa6..6aa38e3 100644
 -            Created::GENERATOR_ID(generatorID),
 -            Created::SENSOR_DATA(selDataStr.c_str()),
 -            Created::EVENT_DIR(assert), Created::SENSOR_PATH(objpath.c_str()));
++        std::string entryPathStr = entryPath;
 +        try
 +        {
-+            recordID = static_cast<uint16_t>(
-+                std::stoul(entryPath.filename()));
++            recordID = getLoggingId(entryPathStr);
 +        }
 +        catch (const std::exception& e)
 +        {
 +            lg2::error("Invalid SEL log entry path: {PATH}: {ERROR}", "PATH",
-+                       entryPath.string(), "ERROR", e.what());
++                       entryPathStr, "ERROR", e.what());
 +            return ipmi::responseUnspecifiedError();
 +        }
      }
  #ifdef OPEN_POWER_SUPPORT
      else if (recordType == procedureType)
--- 
-2.54.0 (Apple Git-157)

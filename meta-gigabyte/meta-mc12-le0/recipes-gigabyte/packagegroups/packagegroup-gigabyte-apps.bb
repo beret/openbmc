@@ -35,4 +35,9 @@ RDEPENDS:${PN}-system = " \
         ipmitool \
         strace \
         frugen \
+        \
+        ami-smbios \
+        dimm-inventory \
+        host-if-gadget \
+        smbios-mdr \
         "
