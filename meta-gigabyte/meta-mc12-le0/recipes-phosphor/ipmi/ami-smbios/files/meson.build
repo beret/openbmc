@@ -13,6 +13,7 @@ project(
 ipmid_dep = dependency('libipmid')
 phosphor_logging_dep = dependency('phosphor-logging')
 sdbusplus_dep = dependency('sdbusplus')
+xz_dep = dependency('liblzma')
 
 shared_module(
   'ami-smbios',
@@ -22,6 +23,7 @@ shared_module(
     ipmid_dep,
     phosphor_logging_dep,
     sdbusplus_dep,
+    xz_dep,
   ],
   install: true,
   install_dir: get_option('libdir') / 'ipmid-providers',

@@ -29,6 +29,8 @@
 #include <sdbusplus/exception.hpp>
 #include <sdbusplus/message.hpp>
 
+#include <lzma.h>
+
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -41,6 +43,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <map>
 #include <string>
 #include <utility>
 #include <vector>
@@ -658,9 +661,176 @@ void captureDataset(ipmi::Iana iana, const std::vector<uint8_t>& body)
     }
 }
 
-// Minimal GET-only answer for the BIOS lite-REST channel, bring-up gated by
-// MC12_LITE_REST. The BIOS polls slot+0 for 6 and reads the response length at
-// slot+0x14; GET bodies are read from 0x10000, non-GET bodies are discarded.
+// --- lite-REST store (bring-up, MC12_LITE_REST) ----------------------------
+//
+// The BIOS uploads its setup data over the 0x0C slot channel and then reads it
+// back. This keeps the uploads in memory and answers the documented routes so
+// the BIOS can finish the exchange. Bring-up only; no persistence.
+struct LiteStore
+{
+    std::string biosSettings;
+    std::string biosRegistry;
+    std::string bootPatch;
+    std::map<std::string, std::string> bootOptions;
+    std::map<std::string, std::string> staticFiles;
+};
+
+LiteStore& liteStore()
+{
+    static LiteStore store;
+    return store;
+}
+
+bool lzmaAloneDecompress(const uint8_t* data, size_t len, std::string& out)
+{
+    if (len < 2 || data[0] != 0x5d)
+    {
+        return false;
+    }
+    lzma_stream strm = LZMA_STREAM_INIT;
+    if (lzma_alone_decoder(&strm, UINT64_MAX) != LZMA_OK)
+    {
+        return false;
+    }
+    out.clear();
+    uint8_t buffer[16384];
+    strm.next_in = data;
+    strm.avail_in = len;
+    lzma_ret ret = LZMA_OK;
+    while (ret == LZMA_OK)
+    {
+        strm.next_out = buffer;
+        strm.avail_out = sizeof(buffer);
+        ret = lzma_code(&strm, LZMA_FINISH);
+        out.append(reinterpret_cast<const char*>(buffer),
+                   sizeof(buffer) - strm.avail_out);
+        if (out.size() > 4U * 1024U * 1024U)
+        {
+            ret = LZMA_MEM_ERROR;
+        }
+    }
+    lzma_end(&strm);
+    return ret == LZMA_STREAM_END;
+}
+
+std::string jsonStringField(const std::string& json, const std::string& key)
+{
+    const std::string pattern = "\"" + key + "\":";
+    size_t pos = json.find(pattern);
+    if (pos == std::string::npos)
+    {
+        return {};
+    }
+    pos += pattern.size();
+    while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t'))
+    {
+        ++pos;
+    }
+    if (pos >= json.size() || json[pos] != '"')
+    {
+        return {};
+    }
+    const size_t end = json.find('"', pos + 1);
+    if (end == std::string::npos)
+    {
+        return {};
+    }
+    return json.substr(pos + 1, end - pos - 1);
+}
+
+bool endsWith(const std::string& value, const std::string& suffix)
+{
+    return value.size() >= suffix.size() &&
+           value.compare(value.size() - suffix.size(), suffix.size(),
+                         suffix) == 0;
+}
+
+void storeMultipartFiles(const std::string& body)
+{
+    const size_t lineEnd = body.find("\r\n");
+    if (lineEnd == std::string::npos || body.rfind("--", 0) != 0)
+    {
+        return;
+    }
+    const std::string boundary = body.substr(0, lineEnd);
+    size_t pos = 0;
+    while (true)
+    {
+        const size_t start = body.find(boundary, pos);
+        if (start == std::string::npos)
+        {
+            break;
+        }
+        pos = start + boundary.size();
+        if (body.compare(pos, 2, "--") == 0)
+        {
+            break;
+        }
+        const size_t headerEnd = body.find("\r\n\r\n", pos);
+        if (headerEnd == std::string::npos)
+        {
+            break;
+        }
+        const size_t next = body.find(boundary, headerEnd + 4);
+        if (next == std::string::npos)
+        {
+            break;
+        }
+        const std::string headers = body.substr(pos, headerEnd - pos);
+        std::string payload = body.substr(headerEnd + 4, next - headerEnd - 4);
+        if (payload.size() >= 2 &&
+            payload.compare(payload.size() - 2, 2, "\r\n") == 0)
+        {
+            payload.resize(payload.size() - 2);
+        }
+        const size_t namePos = headers.find("filename=\"");
+        if (namePos != std::string::npos)
+        {
+            const size_t quote = headers.find('"', namePos + 10);
+            if (quote != std::string::npos)
+            {
+                liteStore().staticFiles[headers.substr(
+                    namePos + 10, quote - namePos - 10)] = std::move(payload);
+            }
+        }
+        pos = next;
+    }
+}
+
+void writeLe32(uint8_t* p, uint32_t value)
+{
+    p[0] = static_cast<uint8_t>(value);
+    p[1] = static_cast<uint8_t>(value >> 8);
+    p[2] = static_cast<uint8_t>(value >> 16);
+    p[3] = static_cast<uint8_t>(value >> 24);
+}
+
+std::string bootOptionsCollection()
+{
+    std::string body =
+        R"({"@odata.id":"/redfish/v1/Systems/Self/BootOptions",)"
+        R"("Name":"Boot Options","Members@odata.count":)";
+    body += std::to_string(liteStore().bootOptions.size());
+    body += R"(,"Members":[)";
+    bool first = true;
+    for (const auto& entry : liteStore().bootOptions)
+    {
+        if (!first)
+        {
+            body += ',';
+        }
+        first = false;
+        body += R"({"@odata.id":"/redfish/v1/Systems/Self/BootOptions/)";
+        body += entry.first;
+        body += R"("})";
+    }
+    body += "]}";
+    return body;
+}
+
+// Answers one BIOS lite-REST request and stores what it uploads. The BIOS
+// polls slot+0 for 6 and reads the response length at slot+0x14; GET bodies
+// are read from 0x10000, non-GET bodies are discarded.
 void serveLiteRest()
 {
     static const bool enabled = std::getenv("MC12_LITE_REST") != nullptr;
@@ -673,7 +843,9 @@ void serveLiteRest()
     {
         return;
     }
-    constexpr size_t mapBytes = 0x20000;
+    // The registry response is ~284 KiB, so map enough for it plus the data
+    // window offset; a smaller map would be overflowed by the memcpy below.
+    constexpr size_t mapBytes = 0x80000;
     void* map = ::mmap(nullptr, mapBytes, PROT_READ | PROT_WRITE, MAP_SHARED,
                        fd, shmWindowPhys);
     ::close(fd);
@@ -687,6 +859,7 @@ void serveLiteRest()
     const unsigned method = slot[0x0c];
     const unsigned urlLen = slot[0x10];
     const unsigned selLen = slot[0x11];
+    const uint32_t dataLen = rdLe32(slot + 0x14);
     if (urlLen == 0 || urlLen > 255 || selLen > 255)
     {
         ::munmap(map, mapBytes);
@@ -694,7 +867,26 @@ void serveLiteRest()
     }
     const std::string url(reinterpret_cast<const char*>(base + 0x10000),
                           urlLen);
+    const size_t bodyOff = urlLen + selLen;
+    const size_t bodyLen =
+        dataLen > bodyOff ? std::min<size_t>(dataLen - bodyOff, 1024 * 1024)
+                          : 0;
+    std::string received;
+    if (bodyLen > 0)
+    {
+        received.assign(reinterpret_cast<const char*>(base + 0x10000 + bodyOff),
+                        bodyLen);
+    }
 
+    std::string decoded;
+    if (!lzmaAloneDecompress(
+            reinterpret_cast<const uint8_t*>(received.data()), received.size(),
+            decoded))
+    {
+        decoded = received;
+    }
+
+    LiteStore& store = liteStore();
     std::string body;
     if (method == 0)
     {
@@ -717,38 +909,129 @@ void serveLiteRest()
                    R"("Links":{"Chassis":[{"@odata.id":)"
                    R"("/redfish/v1/Chassis/Self"}]}})";
         }
+        else if (url == "/redfish/v1/Systems/Self/Bios")
+        {
+            // The upload is kept for the record, but it must not be offered
+            // back as desired settings: the BIOS applies any attributes it
+            // reads here and reboots, so echoing its own push makes it
+            // reboot on every boot.
+            body = R"({"@odata.id":"/redfish/v1/Systems/Self/Bios",)"
+                   R"("Id":"Bios","Name":"BIOS Configuration Current "
+                   R"(Settings","AttributeRegistry":"BiosAttributeRegistry",)"
+                   R"("Attributes":{}})";
+        }
+        else if (url == "/redfish/v1/Registries")
+        {
+            body = R"({"@odata.id":"/redfish/v1/Registries",)"
+                   R"("Name":"Registry Repository",)"
+                   R"("Members@odata.count":1,"Members":[{"@odata.id":)"
+                   R"("/redfish/v1/Registries/BiosAttributeRegistry.json"}]})";
+        }
+        else if (url == "/redfish/v1/Registries/BiosAttributeRegistry.json")
+        {
+            body = store.biosRegistry.empty()
+                       ? R"({"@odata.id":"/redfish/v1/Registries/)"
+                         R"(BiosAttributeRegistry.json"})"
+                       : store.biosRegistry;
+        }
         else if (url == "/redfish/v1/Systems/Self/BootOptions")
         {
-            body = R"({"@odata.id":"/redfish/v1/Systems/Self/BootOptions",)"
-                   R"("Name":"Boot Options","Members@odata.count":0,)"
-                   R"("Members":[]})";
+            body = bootOptionsCollection();
+        }
+        else if (url == "/redfish/v1/Systems/Self/Bios/SD" ||
+                 url == "/redfish/v1/Systems/Self/Bios/Actions/"
+                         "Bios.ChangePassword" ||
+                 url == "/redfish/v1/Systems/Self/Bios/Actions/"
+                         "Bios.ResetBios" ||
+                 url == "/redfish/v1/bios/defaultSD")
+        {
+            // Stock returns the pending value from Redis; with nothing
+            // pending the body is empty. A stub object here makes the BIOS
+            // try to import it as a password and loop.
+            body.clear();
+        }
+        else if (url.rfind("/redfish/v1/Systems/Self/BootOptions/", 0) == 0)
+        {
+            const std::string id = url.substr(
+                std::string("/redfish/v1/Systems/Self/BootOptions/").size());
+            const auto it = store.bootOptions.find(id);
+            body = it != store.bootOptions.end()
+                       ? it->second
+                       : R"({"@odata.id":")" + url + R"("})";
         }
         else
         {
             body = R"({"@odata.id":")" + url + R"("})";
         }
-        std::memcpy(base + 0x10000, body.data(), body.size());
+        constexpr size_t dataOff = 0x10000;
+        if (body.size() > mapBytes - dataOff)
+        {
+            lg2::error("ami-smbios: lite-REST response too large: {LEN}",
+                       "LEN", body.size());
+            body.resize(mapBytes - dataOff);
+        }
+        std::memcpy(base + dataOff, body.data(), body.size());
         slot[0x10] = 0;
         slot[0x11] = 0;
-        const uint32_t n = static_cast<uint32_t>(body.size());
-        slot[0x14] = static_cast<uint8_t>(n);
-        slot[0x15] = static_cast<uint8_t>(n >> 8);
-        slot[0x16] = static_cast<uint8_t>(n >> 16);
-        slot[0x17] = static_cast<uint8_t>(n >> 24);
+        writeLe32(slot + 0x14, static_cast<uint32_t>(body.size()));
+    }
+    else if (method == 1)
+    {
+        if (endsWith(url, "/Systems/Self/Bios"))
+        {
+            if (!decoded.empty() && decoded[0] == '{')
+            {
+                store.biosSettings = decoded;
+            }
+        }
+        else if (endsWith(url, "/Registries/BiosAttributeRegistry.json"))
+        {
+            if (!decoded.empty() && decoded[0] == '{')
+            {
+                store.biosRegistry = decoded;
+            }
+        }
+        else if (url == "/redfish/v1/BiosStaticFiles")
+        {
+            storeMultipartFiles(decoded);
+        }
+        else if (endsWith(url, "/Systems/Self/BootOptions"))
+        {
+            const std::string id = jsonStringField(decoded, "Id");
+            if (!id.empty())
+            {
+                store.bootOptions[id] = decoded;
+            }
+        }
+        writeLe32(slot + 0x14, 0);
+    }
+    else if (method == 2)
+    {
+        store.bootPatch = decoded;
+        writeLe32(slot + 0x14, 0);
+    }
+    else if (method == 7)
+    {
+        const std::string prefix = "/redfish/v1/Systems/Self/BootOptions/";
+        if (url.rfind(prefix, 0) == 0)
+        {
+            store.bootOptions.erase(url.substr(prefix.size()));
+        }
+        writeLe32(slot + 0x14, 0);
     }
     else
     {
-        // POST/PATCH: accept with an empty response body.
-        slot[0x14] = 0;
-        slot[0x15] = 0;
-        slot[0x16] = 0;
-        slot[0x17] = 0;
+        writeLe32(slot + 0x14, 0);
     }
 
-    char line[320];
+    char line[384];
     std::snprintf(line, sizeof(line),
-                  "lite-rest method=%u url=%s selLen=%u respLen=%zu\n", method,
-                  url.c_str(), selLen, body.size());
+                  "lite-rest method=%u url=%s selLen=%u bodyLen=%zu "
+                  "respLen=%zu settings=%zu registry=%zu options=%zu "
+                  "files=%zu\n",
+                  method, url.c_str(), selLen, bodyLen, body.size(),
+                  store.biosSettings.size(), store.biosRegistry.size(),
+                  store.bootOptions.size(), store.staticFiles.size());
     appendCaptureLog(line);
     ::munmap(map, mapBytes);
 }
