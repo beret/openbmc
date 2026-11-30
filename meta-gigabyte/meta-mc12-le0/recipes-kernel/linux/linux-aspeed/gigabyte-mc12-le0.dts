@@ -144,13 +144,13 @@
 };
 
 /*
- * UART1 and UART2 are the host's COM1/COM2 (SuperIO logical devices on the
- * LPC bus).  The BMC must not drive them: SOL routes UART4 to UART1 and
- * opens ttyS3, so a Linux 8250 driver on UART1 would steal the bytes that
- * are meant for the host.  Keep the BMC drivers detached.
+ * The host's COM1 is the BMC's UART1 LPC SUART.  The 8250 driver has to
+ * probe it so the kernel enables the UART1 clock and deasserts its LPC
+ * reset; otherwise the host sees a dead 0x3f8 port.  UART2 (host COM2) is
+ * unused on this board.
  */
 &uart1 {
-        status = "disabled";
+        status = "okay";
 };
 
 &uart2 {
@@ -161,7 +161,7 @@
         status = "okay";
 };
 
-/* Stock firmware uses ttyS3 (UART4) as its SOL port. */
+/* BMC UART4 is the SOL port; the routing block pairs it with UART1. */
 &uart4 {
         status = "okay";
 };

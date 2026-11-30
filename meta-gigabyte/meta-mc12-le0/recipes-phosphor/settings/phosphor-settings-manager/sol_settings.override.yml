@@ -1,0 +1,47 @@
+# net-ipmid reads SOL parameters from
+# /xyz/openbmc_project/ipmi/sol/<channel-name>. Without these objects
+# Activate Payload and Get/Set SOL Parameter fail before the console is
+# touched. The board has one channel per BMC NIC, so define both.
+/xyz/openbmc_project/ipmi/sol/eth0:
+    - Interface: xyz.openbmc_project.Ipmi.SOL
+      Properties:
+          Progress:
+              Default: 0
+          Enable:
+              Default: 'true'
+          ForceEncryption:
+              Default: 'true'
+          ForceAuthentication:
+              Default: 'true'
+          Privilege:
+              Default: 4
+          AccumulateIntervalMS:
+              Default: 20
+          Threshold:
+              Default: 1
+          RetryCount:
+              Default: 7
+          RetryIntervalMS:
+              Default: 100
+
+/xyz/openbmc_project/ipmi/sol/eth1:
+    - Interface: xyz.openbmc_project.Ipmi.SOL
+      Properties:
+          Progress:
+              Default: 0
+          Enable:
+              Default: 'true'
+          ForceEncryption:
+              Default: 'true'
+          ForceAuthentication:
+              Default: 'true'
+          Privilege:
+              Default: 4
+          AccumulateIntervalMS:
+              Default: 20
+          Threshold:
+              Default: 1
+          RetryCount:
+              Default: 7
+          RetryIntervalMS:
+              Default: 100
