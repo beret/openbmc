@@ -12,8 +12,11 @@
 #include "smbios.hpp"
 #include "spd.hpp"
 
+#include <boost/asio/executor_work_guard.hpp>
 #include <boost/asio/io_context.hpp>
+#include <boost/asio/post.hpp>
 #include <boost/asio/posix/stream_descriptor.hpp>
+#include <boost/asio/steady_timer.hpp>
 #include <sdbusplus/asio/connection.hpp>
 #include <sdbusplus/asio/object_server.hpp>
 
@@ -25,6 +28,7 @@
 #include <array>
 #include <cctype>
 #include <cerrno>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -34,11 +38,14 @@
 #include <fstream>
 #include <functional>
 #include <iostream>
+#include <map>
 #include <memory>
 #include <optional>
 #include <set>
 #include <string>
+#include <thread>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -294,6 +301,27 @@ bool isPlaceholder(const std::string& value)
            value == "To Be Filled By O.E.M." || value == "None";
 }
 
+// Redfish takes the last object-path element as the Memory Id, so do not use
+// the kernel's bus-address name (dimm_5_0050) there. The board silkscreen
+// locator is known from the SPD address alone and does not move when the host
+// later supplies a different SMBIOS locator, so it also keeps the Id stable
+// across the SPD-only and SMBIOS-enriched publishes.
+std::string dimmObjectName(uint8_t bus, uint8_t address,
+                           const std::string& deviceName)
+{
+    std::string slot = boardLocator(bus, address);
+    if (slot.empty())
+    {
+        return "dimm_" + sanitizePathElement(deviceName);
+    }
+    const std::string prefix = "DIMM_";
+    if (slot.rfind(prefix, 0) == 0)
+    {
+        slot.erase(0, prefix.size());
+    }
+    return "dimm_" + slot;
+}
+
 // Publishes one DIMM. `smbiosDev` is the matching SMBIOS Type 17 entry when
 // the host has pushed its tables, and nullptr otherwise; it carries the board
 // locator, serial, part/manufacturer and trained speed.
@@ -305,8 +333,8 @@ void publishDimm(sdbusplus::asio::object_server& server,
 {
     // Last path element becomes the Redfish "Id" of the Memory resource.
     const std::string path = std::string(inventoryRoot) +
-                             "/system/chassis/motherboard/dimm_" +
-                             sanitizePathElement(deviceName);
+                             "/system/chassis/motherboard/" +
+                             dimmObjectName(bus, address, deviceName);
     // What we can say without SMBIOS: which EEPROM this actually is.
     const std::string i2cLocator = [&] {
         char buf[32];
@@ -510,22 +538,22 @@ struct SpdDevice
     dimm::SpdInfo info;
 };
 
-// Enumerates the SPD EEPROMs and (re)publishes every populated DIMM, borrowing
-// the silkscreen name and the trained speed from SMBIOS Type 17 when the host
-// has pushed its tables.
-void publishAll(sdbusplus::asio::object_server& server,
-                std::vector<InterfacePtr>& published)
+struct ScanResult
 {
-    // Everything previously published is dropped first: properties cannot be
-    // added to an interface after initialize(), and the property set differs
-    // between "the host has pushed" and "the host has not".
-    for (const auto& iface : published)
-    {
-        server.remove_interface(iface);
-    }
-    published.clear();
-
     std::vector<SpdDevice> found;
+    std::set<std::string> presentDevices;
+    std::vector<smbios::MemoryDevice> devices;
+    size_t readFailures{};
+};
+
+// Reads the SPDs and the host's SMBIOS table without touching D-Bus. This is
+// the slow part (a few i2cget processes per module), so main() runs it on a
+// worker thread and posts the result back to the io_context.
+ScanResult scanSpds()
+{
+    std::vector<SpdDevice> found;
+    std::set<std::string> presentDevices;
+    size_t readFailures = 0;
     std::set<uint8_t> pageSelected;
     std::error_code ec;
     for (const auto& entry : fs::directory_iterator("/sys/bus/i2c/devices", ec))
@@ -542,6 +570,7 @@ void publishAll(sdbusplus::asio::object_server& server,
         }
 
         const std::string deviceName = dir.filename().string();
+        presentDevices.insert(deviceName);
         const auto dash = deviceName.find('-');
         if (dash == std::string::npos)
         {
@@ -580,6 +609,7 @@ void publishAll(sdbusplus::asio::object_server& server,
         auto raw = readSpd(dir / "eeprom");
         if (!raw)
         {
+            ++readFailures;
             std::cerr << "dimm-inventory: " << dir << ": cannot read SPD\n";
             continue;
         }
@@ -589,7 +619,8 @@ void publishAll(sdbusplus::asio::object_server& server,
         {
             // Unpopulated slot, or not a valid DDR4 SPD (bad CRC). Skipping is
             // the point of the CRC check: no DIMM should not mean a bogus
-            // inventory entry.
+            // inventory entry. applyScan() keeps the last good objects if this
+            // device was published before.
             std::cerr << "dimm-inventory: " << dir
                       << ": not a valid DDR4 SPD, skipping\n";
             continue;
@@ -627,25 +658,83 @@ void publishAll(sdbusplus::asio::object_server& server,
         selectSpdPage0(bus);
     }
 
-    const auto devices = smbios::readMemoryDevices(smbiosTablePath);
-    std::vector<bool> claimed(devices.size(), false);
+    ScanResult result;
+    result.found = std::move(found);
+    result.presentDevices = std::move(presentDevices);
+    result.devices = smbios::readMemoryDevices(smbiosTablePath);
+    result.readFailures = readFailures;
+    return result;
+}
+
+// Applies a completed scan on the io_context thread. Each successfully read
+// device is republished as a unit; devices that are still present but whose
+// SPD read failed keep their previous objects.
+size_t applyScan(
+    sdbusplus::asio::object_server& server,
+    std::map<std::string, std::vector<InterfacePtr>>& published,
+    ScanResult result)
+{
+    std::vector<bool> claimed(result.devices.size(), false);
+    std::set<std::string> refreshed;
 
     unsigned enriched = 0;
-    for (const auto& dev : found)
+    for (const auto& dev : result.found)
     {
         const smbios::MemoryDevice* match =
-            matchMemoryDevice(devices, claimed, dev.info);
+            matchMemoryDevice(result.devices, claimed, dev.info);
         if (match != nullptr)
         {
             ++enriched;
         }
+        // Republish only this device. Properties cannot be added to an
+        // initialized sdbusplus interface, so the small set of interfaces is
+        // replaced as a unit when the SPD/SMBIOS data changes. Devices whose
+        // read failed above are not in `found` and keep their old interfaces.
+        auto& interfaces = published[dev.deviceName];
+        for (const auto& iface : interfaces)
+        {
+            server.remove_interface(iface);
+        }
+        interfaces.clear();
         publishDimm(server, dev.deviceName, dev.bus, dev.address, dev.info,
-                    match, published);
+                    match, interfaces);
+        refreshed.insert(dev.deviceName);
     }
 
-    std::cerr << "dimm-inventory: published " << found.size() << " DIMM(s), "
-              << enriched << " matched to " << devices.size()
-              << " populated SMBIOS Type 17 entr(ies)\n";
+    // Drop objects only for devices that are gone from sysfs. A device that is
+    // still present but failed a read keeps its previous objects.
+    for (auto it = published.begin(); it != published.end();)
+    {
+        if (!result.presentDevices.contains(it->first))
+        {
+            for (const auto& iface : it->second)
+            {
+                server.remove_interface(iface);
+            }
+            it = published.erase(it);
+        }
+        else
+        {
+            if (!refreshed.contains(it->first))
+            {
+                std::cerr << "dimm-inventory: " << it->first
+                          << ": SPD unavailable, keeping previous objects\n";
+            }
+            ++it;
+        }
+    }
+
+    std::cerr << "dimm-inventory: refreshed " << result.found.size()
+              << " DIMM(s), " << enriched << " matched to "
+              << result.devices.size()
+              << " populated SMBIOS Type 17 entr(ies), " << published.size()
+              << " object(s) published";
+    if (result.readFailures > 0)
+    {
+        std::cerr << ", " << result.readFailures << " SPD read failure(s)";
+    }
+    std::cerr << "\n";
+    return result.readFailures + (result.presentDevices.empty() ? 1 : 0);
 }
 
 } // namespace
@@ -653,6 +742,7 @@ void publishAll(sdbusplus::asio::object_server& server,
 int main()
 {
     boost::asio::io_context io;
+    [[maybe_unused]] auto workGuard = boost::asio::make_work_guard(io);
     auto conn = std::make_shared<sdbusplus::asio::connection>(io);
     conn->request_name(serviceName);
     sdbusplus::asio::object_server server(conn);
@@ -661,7 +751,66 @@ int main()
     // Inventory.Item to provide an ObjectManager on this path.
     server.add_manager(inventoryRoot);
 
-    std::vector<InterfacePtr> published;
+    std::map<std::string, std::vector<InterfacePtr>> published;
+    auto retryTimer = std::make_shared<boost::asio::steady_timer>(io);
+    unsigned retryCount = 0;
+    bool scanInFlight = false;
+    bool refreshQueued = false;
+
+    // The SPD and SMBIOS reads are slow (a few i2cget processes per module),
+    // so run them on a worker thread and apply the result on the io_context.
+    // D-Bus objects and the object server are only ever touched from the
+    // io_context thread. A request that arrives while a scan is running is
+    // coalesced into one follow-up scan.
+    std::function<void()> refresh = [&]() {
+        if (scanInFlight)
+        {
+            refreshQueued = true;
+            return;
+        }
+        scanInFlight = true;
+        std::thread([&]() {
+            ScanResult result = scanSpds();
+            boost::asio::post(
+                io, [&, result = std::move(result)]() mutable {
+                    scanInFlight = false;
+                    const size_t failures =
+                        applyScan(server, published, std::move(result));
+                    retryTimer->cancel();
+                    if (refreshQueued)
+                    {
+                        refreshQueued = false;
+                        refresh();
+                        return;
+                    }
+                    if (failures == 0)
+                    {
+                        retryCount = 0;
+                        return;
+                    }
+                    if (retryCount >= 20)
+                    {
+                        std::cerr
+                            << "dimm-inventory: giving up on SPD retries after "
+                            << retryCount << " attempts\n";
+                        return;
+                    }
+                    ++retryCount;
+                    retryTimer->expires_after(std::chrono::seconds(15));
+                    retryTimer->async_wait(
+                        [&](const boost::system::error_code& ec) {
+                            if (ec)
+                            {
+                                return;
+                            }
+                            std::cerr
+                                << "dimm-inventory: retrying SPD scan ("
+                                << retryCount << "/20)\n";
+                            refresh();
+                        });
+                });
+        }).detach();
+    };
 
     std::error_code dirError;
     fs::create_directories(smbiosTableDir, dirError);
@@ -689,7 +838,7 @@ int main()
 
     // Publish what the SPDs alone can tell us now; the host may not have
     // POSTed yet.
-    publishAll(server, published);
+    refresh();
 
     if (inotifyFd >= 0)
     {
@@ -723,7 +872,7 @@ int main()
                     {
                         std::cerr << "dimm-inventory: SMBIOS tables changed, "
                                      "republishing\n";
-                        publishAll(server, published);
+                        refresh();
                     }
                     arm();
                 });
