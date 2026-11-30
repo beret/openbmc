@@ -90,14 +90,38 @@ ensure_groups()
     done
 }
 
+admin_shell_ok()
+{
+    shell="$(awk -F: '$1 == "admin" { print $7; exit }' /etc/passwd 2>/dev/null)"
+    [ "$shell" = "/bin/sh" ]
+}
+
+admin_groups_ok()
+{
+    current="$(id -Gn "$ADMIN" 2>/dev/null)" || return 1
+    for group in $ADMIN_GROUPS; do
+        case " $current " in
+        *" $group "*) ;;
+        *) return 1 ;;
+        esac
+    done
+    return 0
+}
+
 ensure_admin()
 {
     [ -n "${ADMIN_FALLBACK_HASH:-}" ] || return 1
     ensure_groups || return 1
 
     if id "$ADMIN" >/dev/null 2>&1; then
-        usermod -s /bin/sh "$ADMIN" || return 1
-        if [ -n "$ADMIN_GROUPS" ]; then
+        # The early account service runs before the user manager.  usermod can
+        # block on the not-yet-ready NSS/userdb path and then time out, even
+        # when the account is already correct.  Only touch it when a field is
+        # actually wrong.
+        if ! admin_shell_ok; then
+            usermod -s /bin/sh "$ADMIN" || return 1
+        fi
+        if [ -n "$ADMIN_GROUPS" ] && ! admin_groups_ok; then
             usermod -G "$(groups_csv)" "$ADMIN" || return 1
         fi
     else
