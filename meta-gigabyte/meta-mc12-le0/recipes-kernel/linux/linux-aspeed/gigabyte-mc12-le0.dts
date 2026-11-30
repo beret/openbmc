@@ -244,7 +244,7 @@
         /*R2*/          "",
         /*R3*/          "spi-bios-hold-n",
         /*R4*/          "",
-        /*R5*/          "",
+        /*R5*/          "vbat-divider-enable",
         /*R6*/          "",
         /*R7*/          "",
         /*S0-S7*/       "","","","","","","","",
@@ -297,7 +297,7 @@
                 &pinctrl_adc1_default /* P5V_S0_SCALED P_5V */
                 &pinctrl_adc2_default /* P3V3_S0_SCALED P_3V3 */
                 &pinctrl_adc4_default /* A_VDDPS5 P_VDDCR */
-                &pinctrl_adc5_default /* [[Some GPIO-related thingie?]] P_VBAT_SCALED P_VBAT */
+                &pinctrl_adc5_default /* P_VBAT_SCALED, divider enabled by R5 */
                 &pinctrl_adc6_default /* VCORE P_VDDCR_MC12 */
                 &pinctrl_adc8_default /* P1V2_VDDQ_S3_S0 P_VDDQ */
                 &pinctrl_adc12_default /* P3V3_S5 P_3V3 */

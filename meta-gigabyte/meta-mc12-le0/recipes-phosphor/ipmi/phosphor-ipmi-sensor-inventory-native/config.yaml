@@ -283,10 +283,78 @@
           0xFF:
             type: double
 
-# Board voltage rails. The D-Bus value is volts; 10 mV per IPMI count.
-0x44:
+# Board voltage rails. The D-Bus value is volts. Direct rails use 10 mV per
+# IPMI count; the divided rails use the stock SDR M/rExp so their raw counts
+# match the vendor firmware and fit in one byte.
+0x40:
+  entityID: 0x07
+  entityInstance: 1
+  sensorType: 0x02
+  path: /xyz/openbmc_project/sensors/voltage/P12V_S5
+  sensorReadingType: 0x01
+  unit: xyz.openbmc_project.Sensor.Value.Unit.Volts
+  multiplierM: 65
+  scale: 0
+  offsetB: 0
+  bExp: 0
+  rExp: -3
+  mutability: Mutability::Read
+  serviceInterface: org.freedesktop.DBus.Properties
+  readingType: readingData
+  interfaces:
+    xyz.openbmc_project.Sensor.Value:
+      Value:
+        Offsets:
+          0xFF:
+            type: double
+
+0x41:
   entityID: 0x07
   entityInstance: 5
+  sensorType: 0x02
+  path: /xyz/openbmc_project/sensors/voltage/P5V_S0
+  sensorReadingType: 0x01
+  unit: xyz.openbmc_project.Sensor.Value.Unit.Volts
+  multiplierM: 257
+  scale: 0
+  offsetB: 0
+  bExp: 0
+  rExp: -4
+  mutability: Mutability::Read
+  serviceInterface: org.freedesktop.DBus.Properties
+  readingType: readingData
+  interfaces:
+    xyz.openbmc_project.Sensor.Value:
+      Value:
+        Offsets:
+          0xFF:
+            type: double
+
+0x42:
+  entityID: 0x07
+  entityInstance: 3
+  sensorType: 0x02
+  path: /xyz/openbmc_project/sensors/voltage/P3V3_S0
+  sensorReadingType: 0x01
+  unit: xyz.openbmc_project.Sensor.Value.Unit.Volts
+  multiplierM: 173
+  scale: 0
+  offsetB: 0
+  bExp: 0
+  rExp: -4
+  mutability: Mutability::Read
+  serviceInterface: org.freedesktop.DBus.Properties
+  readingType: readingData
+  interfaces:
+    xyz.openbmc_project.Sensor.Value:
+      Value:
+        Offsets:
+          0xFF:
+            type: double
+
+0x44:
+  entityID: 0x07
+  entityInstance: 7
   sensorType: 0x02
   path: /xyz/openbmc_project/sensors/voltage/A_VDDPS5
   sensorReadingType: 0x01
@@ -306,9 +374,31 @@
           0xFF:
             type: double
 
-0x46:
+0x45:
   entityID: 0x07
   entityInstance: 6
+  sensorType: 0x02
+  path: /xyz/openbmc_project/sensors/voltage/P_VBAT
+  sensorReadingType: 0x01
+  unit: xyz.openbmc_project.Sensor.Value.Unit.Volts
+  multiplierM: 212
+  scale: 0
+  offsetB: 0
+  bExp: 0
+  rExp: -4
+  mutability: Mutability::Read
+  serviceInterface: org.freedesktop.DBus.Properties
+  readingType: readingData
+  interfaces:
+    xyz.openbmc_project.Sensor.Value:
+      Value:
+        Offsets:
+          0xFF:
+            type: double
+
+0x46:
+  entityID: 0x07
+  entityInstance: 8
   sensorType: 0x02
   path: /xyz/openbmc_project/sensors/voltage/VCORE
   sensorReadingType: 0x01
@@ -330,7 +420,7 @@
 
 0x48:
   entityID: 0x07
-  entityInstance: 7
+  entityInstance: 9
   sensorType: 0x02
   path: /xyz/openbmc_project/sensors/voltage/P1V2_VDDQ
   sensorReadingType: 0x01
@@ -340,6 +430,50 @@
   offsetB: 0
   bExp: 0
   rExp: -2
+  mutability: Mutability::Read
+  serviceInterface: org.freedesktop.DBus.Properties
+  readingType: readingData
+  interfaces:
+    xyz.openbmc_project.Sensor.Value:
+      Value:
+        Offsets:
+          0xFF:
+            type: double
+
+0x4c:
+  entityID: 0x07
+  entityInstance: 4
+  sensorType: 0x02
+  path: /xyz/openbmc_project/sensors/voltage/P3V3_S5
+  sensorReadingType: 0x01
+  unit: xyz.openbmc_project.Sensor.Value.Unit.Volts
+  multiplierM: 173
+  scale: 0
+  offsetB: 0
+  bExp: 0
+  rExp: -4
+  mutability: Mutability::Read
+  serviceInterface: org.freedesktop.DBus.Properties
+  readingType: readingData
+  interfaces:
+    xyz.openbmc_project.Sensor.Value:
+      Value:
+        Offsets:
+          0xFF:
+            type: double
+
+0x4d:
+  entityID: 0x07
+  entityInstance: 2
+  sensorType: 0x02
+  path: /xyz/openbmc_project/sensors/voltage/A_VDD18S5
+  sensorReadingType: 0x01
+  unit: xyz.openbmc_project.Sensor.Value.Unit.Volts
+  multiplierM: 98
+  scale: 0
+  offsetB: 0
+  bExp: 0
+  rExp: -4
   mutability: Mutability::Read
   serviceInterface: org.freedesktop.DBus.Properties
   readingType: readingData

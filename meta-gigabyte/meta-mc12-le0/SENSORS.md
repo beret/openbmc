@@ -22,20 +22,57 @@ Addresses in the stock column are **8-bit** as written in the vendor map
 
 | Stock name | no | ADC ch | Nominal | OpenBMC | State |
 | --- | --- | ---: | --- | --- | --- |
+| `P12V_S5_SCALED` | 0x40 | 0 | 12 V standby | `P12V_S5` | published, `ScaleFactor 0.108173` |
+| `P5V_S0_SCALED` | 0x41 | 1 | 5 V | `P5V_S0` | published, `ScaleFactor 0.273589` |
+| `P3V3_S0_SCALED` | 0x42 | 2 | 3.3 V | `P3V3_S0` | published, `ScaleFactor 0.406431` |
 | `A_VDDPS5` | 0x44 | 4 | SoC/VDDP, ~0.9 V | `A_VDDPS5` | published, `ScaleFactor 1.0` |
+| `P_VBAT_SCALED` | 0x45 | 5 | 3.0 V coin cell | `P_VBAT` | published, `ScaleFactor 0.331663`; divider enabled over GPIO141 (R5) |
 | `VCORE` | 0x46 | 6 | core, 0.8–1.5 V | `VCORE` | published, `ScaleFactor 1.0` |
 | `P1V2_VDDQ_S3_S0` | 0x48 | 8 | DDR4 VDDQ, 1.2 V | `P1V2_VDDQ` | published, `ScaleFactor 1.0`; stock marks it `hide="1"` |
-| `P12V_S5_SCALED` | 0x40 | 0 | 12 V standby | — | **not published**: divider ratio unknown |
-| `P5V_S0_SCALED` | 0x41 | 1 | 5 V | — | **not published**: divider ratio unknown |
-| `P3V3_S0_SCALED` | 0x42 | 2 | 3.3 V | — | **not published**: divider ratio unknown |
-| `P_VBAT_SCALED` | 0x45 | 5 | 3.0 V coin cell | — | **not published**: divider ratio unknown, GPIO-switched |
-| `P3V3_S5` | 0x4c | 12 | 3.3 V standby | — | **not published**: divider ratio unknown |
-| `A_VDD18S5` | 0x4d | 13 | 1.8 V | — | **not published**: divider ratio unknown |
+| `P3V3_S5` | 0x4c | 12 | 3.3 V standby | `P3V3_S5` | published, `ScaleFactor 0.406431` |
+| `A_VDD18S5` | 0x4d | 13 | 1.8 V | `A_VDD18S5` | published, `ScaleFactor 0.717474` |
 
-The six unpublished rails are readable as raw millivolts; what is missing is
-the board divider ratio. `meta-amd` daytonax's OpenBMC config uses (`0.112` 12 V, 
-`0.272` 5 V, `0.411` 3.3 V, `0.750` 1.8 V). Those are similar to the back-solved values
-on a test board, when assuming the board is at normal rail voltages.
+The divided rails used to be omitted because the board divider ratios were
+unknown. They are now derived from the stock runtime SDR:
+`/conf/BMC1/wolfpass/SDR.dat` contains the generated records, and each record's
+packed **M** and **Rexp** fields give
+
+```
+rail_volts = M * raw8 * 10^Rexp
+```
+
+where `raw8` is the 8-bit ADC code. OpenBMC's `iio-hwmon` reports the pin in
+millivolts, with 7.03125 mV per 8-bit count (4 × the Aspeed ADC LSB), so the
+entity-manager divisor is
+
+```
+ScaleFactor = 0.00703125 / (M * 10^Rexp)
+```
+
+| Rail | Stock M | Rexp | Derived `ScaleFactor` | Pin mV, 2026-11-17 | Reads |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `P12V_S5` | 65 | -3 | 0.108173 | 1306 | 12.07 V |
+| `P5V_S0` | 257 | -4 | 0.273589 | 1371 | 5.01 V |
+| `P3V3_S0` | 173 | -4 | 0.406431 | 1340 | 3.30 V |
+| `P3V3_S5` | 173 | -4 | 0.406431 | 1352 | 3.33 V |
+| `A_VDD18S5` | 98 | -4 | 0.717474 | 1299 | 1.81 V |
+| `P_VBAT` | 212 | -4 | 0.331663 | 171 (switch off) | 0.52 V; 3.0 V with GPIO141 high |
+
+These agree with the nominal rails and with `meta-amd` daytonax's independent
+board factors (`0.112`, `0.272`, `0.411`, `0.750`) to within 4 %, so the stock
+coefficients and the measured pin voltages corroborate each other. The earlier
+`P5V_S0` value of 320 in the research notes was a misread of the 10-bit M field;
+the packed value is 257, which is the one that reproduces 5.0 V.
+
+`P_VBAT` sits behind a GPIO switch, as the stock map's `GPIO_SWITCH chnl="141"`
+shows. The line is named `vbat-divider-enable` in the device tree, and
+`dbus-sensors` turns it on for the ADC sample, waits for the divider to settle,
+then turns it off. Without that switch the pin floats near 0.17 V and the rail
+would read about 0.5 V.
+
+The three direct rails (`A_VDDPS5`, `VCORE`, `P1V2_VDDQ`) keep
+`ScaleFactor 1.0`; the stock records use M = 70, Rexp = -4, which is equivalent
+to 1.00446 and differs from direct by less than the ADC quantization.
 
 ## Fans and PWM
 
