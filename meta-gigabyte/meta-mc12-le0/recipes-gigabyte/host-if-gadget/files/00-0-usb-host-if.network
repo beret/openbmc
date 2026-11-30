@@ -5,12 +5,19 @@
 # phosphor-networkd (which requests DHCP) and before
 # 60-phosphor-networkd-default.network, so usb0 always keeps the DMTF USB
 # link-local address and never leases an address over the point-to-point link.
+#
+# Only IPv6 link-local autoconfiguration is enabled: the static 169.254.0.17/16
+# already covers the IPv4 link-local subnet, so IPv4LL would add a second
+# address. IPv6LL is useful for host-side dual-stack reachability and is local
+# to this point-to-point link. No router advertisements are accepted.
 [Match]
 Name=usb0
 
 [Network]
 Address=169.254.0.17/16
 DHCP=no
-LinkLocalAddressing=no
+LinkLocalAddressing=ipv6
+IPv6LinkLocalAddressGenerationMode=eui64
+IPv6PrivacyExtensions=no
 IPv6AcceptRA=no
 ConfigureWithoutCarrier=yes
