@@ -14,6 +14,11 @@ SANITY_TESTED_DISTROS:append ?= " *"
 # admin fallback then stays usable without an expiry.
 #ADMIN_FORCE_PASSWORD_CHANGE = "0"
 
+# Build-time hostname written to /etc/hostname and /etc/hosts. The default is
+# ${MACHINE}; uncomment and edit for a unique per-build/device name. The current
+# image has no first-boot hostname service.
+#hostname:pn-base-files = "mc12-le0"
+
 USER_CLASSES ?= "buildstats"
 PATCHRESOLVE = "noop"
 BB_DISKMON_DIRS = "\
