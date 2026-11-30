@@ -1,0 +1,40 @@
+# Seed for phosphor-network-manager.
+#
+# The manager reads this file when it exists and only generates a new one when
+# it is missing. Seeding it keeps usb0 visible to bmcweb/Redfish with DHCP
+# disabled from the first boot, instead of the manager creating a DHCP client
+# configuration and waiting for a later override.
+[Match]
+Name=usb0
+
+[Link]
+MACAddress=02:00:00:00:01:01
+
+[Network]
+Address=169.254.0.17/16
+DHCP=false
+LinkLocalAddressing=ipv6
+IPv6LinkLocalAddressGenerationMode=eui64
+IPv6PrivacyExtensions=no
+IPv6AcceptRA=false
+ConfigureWithoutCarrier=yes
+
+# Present so the network manager can parse its DHCP settings without warnings;
+# DHCP remains disabled above.
+[DHCPv4]
+ClientIdentifier=mac
+UseDNS=true
+UseDomains=true
+UseHostname=true
+UseNTP=true
+SendHostname=true
+
+[DHCPv6]
+UseDNS=true
+UseDomains=true
+UseHostname=true
+UseNTP=true
+SendHostname=true
+
+[IPv6AcceptRA]
+DHCPv6Client=false
