@@ -12,15 +12,17 @@
 # Manager when it is a valid 11- or 12-character alphanumeric value. Invalid or
 # missing serial data leaves the fallback.
 #
-# The state file records the image build and only reaches "complete" after the
-# password has been applied and the expiry has been verified. A boot after any
-# failed step reruns provisioning instead of trusting a stale marker.
+# The state file records the image build and reaches "complete" after this run
+# applies the fallback/serial password and expiry, or preserves a password an
+# operator changed first. A boot after any failed step reruns provisioning
+# instead of trusting a stale marker.
 #
-# The password is marked expired after this runs. The first login must use
-# bmcweb, which requires changing the password; SSH, Redfish, and the web
-# interface work after that change. Set ADMIN_FORCE_PASSWORD_CHANGE=0 in
-# local.conf if bmcweb's change flow is unavailable; root access remains
-# unchanged for now.
+# The password is marked expired only when this script actually sets/validates
+# it; a password changed by an operator during provisioning is preserved.
+# The first login must use bmcweb, which requires changing the password; SSH,
+# Redfish, and the web interface work after that change. Set
+# ADMIN_FORCE_PASSWORD_CHANGE=0 in local.conf if bmcweb's change flow is
+# unavailable; root access remains unchanged for now.
 #
 # This script never logs the serial or the password.
 
@@ -116,6 +118,11 @@ image_id()
     printf '%s' "${BUILD_ID:-${VERSION_ID:-unknown}}"
 }
 
+admin_hash()
+{
+    awk -F: '$1 == "admin" { print $2; exit }' /etc/shadow 2>/dev/null
+}
+
 password_expired()
 {
     field="$(awk -F: '$1 == "admin" { print $3; exit }' /etc/shadow 2>/dev/null)"
@@ -141,8 +148,9 @@ state_is_current()
     [ "${STATE_IMAGE_ID:-}" = "$(image_id)" ] || return 1
     [ "${STATE_FORCE_CHANGE:-}" = "$FORCE_CHANGE" ] || return 1
     id "$ADMIN" >/dev/null 2>&1 || return 1
-    # Expiry is required when completing provisioning, but not afterwards: a
-    # user who changed the password must not have it expired/reset on every boot.
+    # Expiry is not part of state identity: a user who changed the password
+    # must not have it expired/reset on every boot. Race-skip paths also record
+    # complete without applying expiry.
 }
 
 write_state()
@@ -165,6 +173,15 @@ write_state()
     fi
     chmod 600 "$STATE_FILE"
     sync 2>/dev/null || true
+}
+
+finish_preserving_password()
+{
+    if ! write_state; then
+        log "failed to record provisioning state"
+        exit 1
+    fi
+    exit 0
 }
 
 if [ "${1:-}" = "--ensure-account" ]; then
@@ -203,12 +220,35 @@ if state_is_current; then
     exit 0
 fi
 
+# The image ships the fallback hash. A different hash means an operator or an
+# earlier provisioning run already set a password. Preserve it, including when
+# the state file was lost, instead of overwriting it on the next boot.
+original_hash="$(admin_hash)"
+[ -n "$original_hash" ] || {
+    log "cannot read ${ADMIN} password hash"
+    exit 1
+}
+if [ "$original_hash" != "$ADMIN_FALLBACK_HASH" ]; then
+    log "${ADMIN} password was already changed; leaving it unchanged"
+    finish_preserving_password
+fi
+
+# Reading the FRU can take tens of seconds. An operator can change the password
+# during that window; do not overwrite the new password or expire it.
 serial="$(read_serial || true)"
+current_hash="$(admin_hash)"
+if [ "$current_hash" != "$original_hash" ]; then
+    log "${ADMIN} password changed during provisioning; leaving it unchanged"
+    finish_preserving_password
+fi
+
+expected_hash="$original_hash"
 if [ -n "${serial:-}" ] && is_valid_serial "$serial"; then
     set_admin_password "$serial"
     case "$?" in
     0)
         log "${ADMIN} password set from FRU serial"
+        expected_hash="$(admin_hash)"
         ;;
     1)
         log "keeping ${DEFAULT_PASSWORD} fallback for ${ADMIN}"
@@ -223,6 +263,11 @@ else
 fi
 
 if [ "$FORCE_CHANGE" = "1" ]; then
+    # Close the race with an operator password change before applying expiry.
+    if [ "$(admin_hash)" != "$expected_hash" ]; then
+        log "${ADMIN} password changed before expiry; not expiring it"
+        finish_preserving_password
+    fi
     if ! passwd -e "$ADMIN" >/dev/null 2>&1; then
         log "could not mark ${ADMIN} password expired"
         exit 1
