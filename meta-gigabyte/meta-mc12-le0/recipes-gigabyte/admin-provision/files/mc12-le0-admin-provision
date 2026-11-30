@@ -141,10 +141,8 @@ state_is_current()
     [ "${STATE_IMAGE_ID:-}" = "$(image_id)" ] || return 1
     [ "${STATE_FORCE_CHANGE:-}" = "$FORCE_CHANGE" ] || return 1
     id "$ADMIN" >/dev/null 2>&1 || return 1
-    if [ "$FORCE_CHANGE" = "1" ]; then
-        password_expired || return 1
-        dbus_password_expired || return 1
-    fi
+    # Expiry is required when completing provisioning, but not afterwards: a
+    # user who changed the password must not have it expired/reset on every boot.
 }
 
 write_state()
