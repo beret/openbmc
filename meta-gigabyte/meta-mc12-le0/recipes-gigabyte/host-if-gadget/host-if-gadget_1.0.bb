@@ -13,7 +13,6 @@ FILESEXTRAPATHS:prepend := "${THISDIR}/files:"
 SRC_URI = " \
     file://host-if-gadget-setup.sh \
     file://host-if-gadget.service \
-    file://70-usb-host-if.network \
     file://00-bmc-usb0.network \
     "
 
@@ -35,10 +34,6 @@ do_install() {
     install -m 0644 ${UNPACKDIR}/host-if-gadget.service \
         ${D}${systemd_system_unitdir}/
 
-    install -d ${D}${systemd_unitdir}/network
-    install -m 0644 ${UNPACKDIR}/70-usb-host-if.network \
-        ${D}${systemd_unitdir}/network/
-
     # Seed the file phosphor-network-manager reads. It only generates a new
     # one when this is missing, so usb0 is exposed by bmcweb with DHCP
     # disabled from the first boot instead of being written as a DHCP client.
@@ -47,5 +42,4 @@ do_install() {
         ${D}${sysconfdir}/systemd/network/
 }
 
-FILES:${PN} += "${systemd_unitdir}/network/70-usb-host-if.network"
 FILES:${PN} += "${sysconfdir}/systemd/network/00-bmc-usb0.network"
