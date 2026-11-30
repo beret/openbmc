@@ -174,7 +174,8 @@ void configureDbusAccount(sdbusplus::bus_t& bus, const std::string& username)
     setUserProperty(bus, path, "UserGroups",
                     std::vector<std::string>{"redfish"});
     setUserProperty(bus, path, "UserEnabled", true);
-    setUserProperty(bus, path, "UserPasswordExpired", false);
+    // This user-manager permits forcing expiry but rejects clearing this
+    // property. chpasswd below clears password expiry when setting the secret.
 }
 
 int configureSystemAccount(const std::string& username, bool exists)

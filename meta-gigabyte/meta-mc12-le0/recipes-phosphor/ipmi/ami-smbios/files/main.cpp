@@ -919,13 +919,20 @@ std::string litePendingBiosResponse(const std::string& url,
     const std::string token = store.syncToken.empty() ? std::string("Dummyetag") : store.syncToken;
     std::string attrs = id == "SD" && liteRestorePending()
                             ? liteRestoreAttributes() : "{}";
-    if (attrs.empty() || attrs.front() != '{' || attrs.back() != '}')
+    // F21 treats any non-empty pending object as an apply request, even
+    // with empty Attributes. Only an explicit restore may return a body.
+    if (attrs.empty() || attrs == "{}" || attrs.front() != '{' ||
+        attrs.back() != '}')
     {
-        attrs = "{}";
+        if (id == "SD")
+        {
+            store.offeredRestore.clear();
+        }
+        return {};
     }
     if (id == "SD")
     {
-        store.offeredRestore = attrs == "{}" ? std::string{} : attrs;
+        store.offeredRestore = attrs;
     }
     return std::string(R"({"@odata.type":"#Bios.1.0.6.Bios","@odata.id":")") +
            url + R"(","Id":")" + id + R"(","Name":")" + name +
