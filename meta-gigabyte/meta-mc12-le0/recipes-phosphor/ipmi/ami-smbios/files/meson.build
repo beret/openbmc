@@ -24,6 +24,7 @@ shared_module(
     phosphor_logging_dep,
     sdbusplus_dep,
     xz_dep,
+    dependency('nlohmann_json'),
   ],
   install: true,
   install_dir: get_option('libdir') / 'ipmid-providers',

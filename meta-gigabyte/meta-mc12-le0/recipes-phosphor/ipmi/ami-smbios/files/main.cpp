@@ -30,6 +30,7 @@
 #include <sdbusplus/message.hpp>
 
 #include <lzma.h>
+#include <nlohmann/json.hpp>
 
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -43,6 +44,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <dirent.h>
 #include <map>
 #include <string>
 #include <utility>
@@ -673,12 +675,296 @@ struct LiteStore
     std::string bootPatch;
     std::map<std::string, std::string> bootOptions;
     std::map<std::string, std::string> staticFiles;
+    bool loaded = false;
+    // True while the next BIOS push should be invited (the e10bbf04c1
+    // behavior). False after the full push: the current Bios object is
+    // returned with no attributes, so the BIOS never applies our copy back.
+    bool awaitingPush = true;
+    std::string offeredRestore;
+    bool receivedSettings = false;
+    bool receivedRegistry = false;
+    bool receivedSetupData = false;
+    bool receivedBootOptions = false;
+    std::string syncToken;
 };
 
 LiteStore& liteStore()
 {
     static LiteStore store;
     return store;
+}
+
+// Volatile, tmpfs-backed setup store. The BIOS re-sends this data on every
+// boot, so nothing here is written to persistent flash. /var/volatile is
+// tmpfs on this image; it survives an ipmid restart within one BMC uptime but
+// is lost on a BMC reboot, which is exactly the desired lifetime.
+constexpr const char* liteStoreRoot = "/var/volatile/mc12-le0/bios";
+
+std::string liteStorePath(const std::string& name)
+{
+    return std::string(liteStoreRoot) + "/" + name;
+}
+
+void ensureLiteStoreDir()
+{
+    ::mkdir("/var/volatile/mc12-le0", 0700);
+    ::mkdir(liteStoreRoot, 0700);
+    ::mkdir(liteStorePath("static").c_str(), 0700);
+    ::mkdir(liteStorePath("boot-options").c_str(), 0700);
+}
+
+std::string readLiteText(const std::string& path)
+{
+    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
+    {
+        return {};
+    }
+    struct stat st{};
+    if (::fstat(fd, &st) != 0 || st.st_size < 0 ||
+        static_cast<uint64_t>(st.st_size) > 16U * 1024U * 1024U)
+    {
+        ::close(fd);
+        return {};
+    }
+    std::string data(static_cast<size_t>(st.st_size), '\0');
+    size_t done = 0;
+    while (done < data.size())
+    {
+        const ssize_t n = ::read(fd, data.data() + done, data.size() - done);
+        if (n <= 0)
+        {
+            ::close(fd);
+            return {};
+        }
+        done += static_cast<size_t>(n);
+    }
+    ::close(fd);
+    return data;
+}
+
+void writeLiteText(const std::string& path, const std::string& data)
+{
+    writeCaptureFile(path.c_str(), reinterpret_cast<const uint8_t*>(data.data()),
+                     data.size());
+}
+
+bool liteFileExists(const std::string& path)
+{
+    return ::access(path.c_str(), F_OK) == 0;
+}
+
+std::string liteSafeName(const std::string& name)
+{
+    std::string out;
+    out.reserve(name.size());
+    for (const unsigned char c : name)
+    {
+        const bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                        (c >= '0' && c <= '9') || c == '.' || c == '_' ||
+                        c == '-';
+        out += ok ? static_cast<char>(c) : '_';
+    }
+    if (out.empty() || out == "." || out == "..")
+    {
+        return "_";
+    }
+    return out;
+}
+
+void loadLiteMap(const std::string& dir,
+                 std::map<std::string, std::string>& out)
+{
+    DIR* d = ::opendir(dir.c_str());
+    if (d == nullptr)
+    {
+        return;
+    }
+    while (struct dirent* ent = ::readdir(d))
+    {
+        if (ent->d_name[0] == '.')
+        {
+            continue;
+        }
+        const std::string name = ent->d_name;
+        const std::string path = dir + "/" + name;
+        struct stat st{};
+        if (::stat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode))
+        {
+            continue;
+        }
+        out[name] = readLiteText(path);
+    }
+    ::closedir(d);
+}
+
+void loadLiteStore()
+{
+    LiteStore& store = liteStore();
+    if (store.loaded)
+    {
+        return;
+    }
+    store.loaded = true;
+    ensureLiteStoreDir();
+    store.biosSettings = readLiteText(liteStorePath("settings.json"));
+    store.biosRegistry = readLiteText(liteStorePath("registry.json"));
+    store.bootPatch = readLiteText(liteStorePath("boot.patch"));
+    store.syncToken = readLiteText(liteStorePath("sync.token"));
+    store.awaitingPush = readLiteText(liteStorePath("state")) != "synced";
+    loadLiteMap(liteStorePath("static"), store.staticFiles);
+    loadLiteMap(liteStorePath("boot-options"), store.bootOptions);
+}
+
+std::string computeLiteToken()
+{
+    const LiteStore& store = liteStore();
+    // Stable, non-secret sync marker for operators. Not sent back as BIOS
+    // attributes; it just identifies the captured settings version.
+    uint64_t hash = 14695981039346656037ULL;
+    for (const std::string* text : {&store.biosSettings, &store.biosRegistry})
+    {
+        for (const unsigned char c : *text)
+        {
+            hash ^= c;
+            hash *= 1099511628211ULL;
+        }
+    }
+    char token[32];
+    std::snprintf(token, sizeof(token), "%016llx",
+                  static_cast<unsigned long long>(hash));
+    return token;
+}
+
+void persistLiteStore()
+{
+    LiteStore& store = liteStore();
+    ensureLiteStoreDir();
+    if (store.syncToken.empty())
+    {
+        store.syncToken = computeLiteToken();
+    }
+    writeLiteText(liteStorePath("settings.json"), store.biosSettings);
+    writeLiteText(liteStorePath("registry.json"), store.biosRegistry);
+    writeLiteText(liteStorePath("boot.patch"), store.bootPatch);
+    writeLiteText(liteStorePath("sync.token"), store.syncToken);
+    writeLiteText(liteStorePath("state"),
+                  store.awaitingPush ? "awaiting-push" : "synced");
+    for (const auto& [name, data] : store.staticFiles)
+    {
+        writeLiteText(liteStorePath("static/" + liteSafeName(name)), data);
+    }
+    for (const auto& [id, data] : store.bootOptions)
+    {
+        writeLiteText(liteStorePath("boot-options/" + liteSafeName(id)), data);
+    }
+}
+
+bool liteSyncEnabled()
+{
+    static const bool enabled = std::getenv("MC12_LITE_REST_SYNC") != nullptr ||
+                                std::getenv("MC12_LITE_REST_CAPTURE") != nullptr;
+    return enabled;
+}
+
+bool liteRestorePending()
+{
+    return liteFileExists(liteStorePath("restore.json"));
+}
+
+// Read an operator-supplied restore map. Accept either a bare Attributes map
+// or a complete Bios object containing one. The map is only used in the
+// pending SD object for a deliberate restore; it is never echoed into the
+// current Bios object on ordinary sync boots.
+std::string liteRestoreAttributes()
+{
+    const auto json = nlohmann::json::parse(
+        readLiteText(liteStorePath("restore.json")), nullptr, false);
+    if (!json.is_object())
+    {
+        return {};
+    }
+    const auto& attrs = json.contains("Attributes") ? json["Attributes"] : json;
+    if (!attrs.is_object() || attrs.empty())
+    {
+        return {};
+    }
+    for (const auto& [key, value] : attrs.items())
+    {
+        if (key.empty() || !(value.is_string() || value.is_boolean() ||
+                             value.is_number()))
+        {
+            return {};
+        }
+    }
+    return attrs.dump();
+}
+
+std::string liteCurrentBiosResponse(const std::string& url)
+{
+    const LiteStore& store = liteStore();
+    const std::string token = store.syncToken.empty() ? std::string("Dummyetag") : store.syncToken;
+    return std::string(R"({"@odata.type":"#Bios.1.0.6.Bios","@odata.id":")") +
+           url +
+           R"(","Id":"Bios","Name":"BIOS Configuration Current Settings","Description":"BIOS Configuration Current Settings","AttributeRegistry":"BiosAttributeRegistry","@Redfish.Settings":{"@odata.type":"#Settings.v1_2_1.Settings","ETag":")" +
+           token +
+           R"(","Messages":[]},"Attributes":{}})";
+}
+
+std::string litePendingBiosResponse(const std::string& url,
+                                    const std::string& id,
+                                    const std::string& name)
+{
+    LiteStore& store = liteStore();
+    const std::string token = store.syncToken.empty() ? std::string("Dummyetag") : store.syncToken;
+    std::string attrs = id == "SD" && liteRestorePending()
+                            ? liteRestoreAttributes() : "{}";
+    if (attrs.empty() || attrs.front() != '{' || attrs.back() != '}')
+    {
+        attrs = "{}";
+    }
+    if (id == "SD")
+    {
+        store.offeredRestore = attrs == "{}" ? std::string{} : attrs;
+    }
+    return std::string(R"({"@odata.type":"#Bios.1.0.6.Bios","@odata.id":")") +
+           url + R"(","Id":")" + id + R"(","Name":")" + name +
+           R"(","Description":")" + name +
+           R"(","AttributeRegistry":"BiosAttributeRegistry","@Redfish.Settings":{"@odata.type":"#Settings.v1_2_1.Settings","ETag":")" +
+           token + R"(","Messages":[]},"Attributes":)" + attrs + "}";
+}
+
+bool liteRestoreApplied(const std::string& decoded)
+{
+    const LiteStore& store = liteStore();
+    if (store.offeredRestore.empty() ||
+        store.offeredRestore != liteRestoreAttributes())
+    {
+        return false;
+    }
+    const auto current = nlohmann::json::parse(decoded, nullptr, false);
+    if (!current.is_object() || !current.contains("Attributes") ||
+        !current["Attributes"].is_object())
+    {
+        return false;
+    }
+    const auto desired = nlohmann::json::parse(store.offeredRestore);
+    for (const auto& [key, value] : desired.items())
+    {
+        if (!current["Attributes"].contains(key) ||
+            current["Attributes"][key] != value)
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool liteFullPushComplete()
+{
+    const LiteStore& store = liteStore();
+    return store.receivedSettings && store.receivedRegistry &&
+           store.receivedSetupData && store.receivedBootOptions;
 }
 
 bool lzmaAloneDecompress(const uint8_t* data, size_t len, std::string& out)
@@ -854,12 +1140,13 @@ void serveLiteRest()
         lg2::error("ami-smbios: lite-REST window map failed");
         return;
     }
+    loadLiteStore();
+    const bool sync = liteSyncEnabled();
     uint8_t* base = static_cast<uint8_t*>(map);
     uint8_t* slot = base + 0x2500;
     const unsigned method = slot[0x0c];
     const unsigned urlLen = slot[0x10];
     const unsigned selLen = slot[0x11];
-    const uint32_t dataLen = rdLe32(slot + 0x14);
     if (urlLen == 0 || urlLen > 255 || selLen > 255)
     {
         ::munmap(map, mapBytes);
@@ -867,19 +1154,29 @@ void serveLiteRest()
     }
     const std::string url(reinterpret_cast<const char*>(base + 0x10000),
                           urlLen);
+    const uint32_t dataLen = rdLe32(slot + 0x14);
     const size_t bodyOff = urlLen + selLen;
-    const size_t bodyLen =
-        dataLen > bodyOff ? std::min<size_t>(dataLen - bodyOff, 1024 * 1024)
-                          : 0;
+    size_t bodyLen = 0;
     std::string received;
-    if (bodyLen > 0)
+    // GET responses are produced locally; do not interpret the stale response
+    // length in the slot as a request body. For uploads, cap the read to the
+    // mapped window (the old code could over-read a stale large length).
+    if (method != 0 && dataLen > bodyOff && bodyOff < mapBytes - 0x10000)
     {
-        received.assign(reinterpret_cast<const char*>(base + 0x10000 + bodyOff),
-                        bodyLen);
+        const size_t available = mapBytes - 0x10000 - bodyOff;
+        bodyLen = std::min<size_t>(dataLen - bodyOff,
+                                   std::min<size_t>(available, 1024U * 1024U));
+        if (bodyLen > 0)
+        {
+            received.assign(
+                reinterpret_cast<const char*>(base + 0x10000 + bodyOff),
+                bodyLen);
+        }
     }
 
     std::string decoded;
-    if (!lzmaAloneDecompress(
+    if (!received.empty() &&
+        !lzmaAloneDecompress(
             reinterpret_cast<const uint8_t*>(received.data()), received.size(),
             decoded))
     {
@@ -892,6 +1189,17 @@ void serveLiteRest()
     {
         if (url == "/redfish/v1/")
         {
+            if (sync && !liteRestorePending())
+            {
+                // Each driver cycle starts with the service root. Invite a
+                // fresh push for this cycle; after the full push the current
+                // Bios object goes back to an empty attribute map.
+                store.awaitingPush = true;
+                store.receivedSettings = false;
+                store.receivedRegistry = false;
+                store.receivedSetupData = false;
+                store.receivedBootOptions = false;
+            }
             body = R"({"@odata.id":"/redfish/v1/","Id":"RootService",)"
                    R"("Name":"Root Service","RedfishVersion":"1.7.0",)"
                    R"("UUID":"00000000-0000-0000-0000-000000000000",)"
@@ -909,16 +1217,29 @@ void serveLiteRest()
                    R"("Links":{"Chassis":[{"@odata.id":)"
                    R"("/redfish/v1/Chassis/Self"}]}})";
         }
-        else if (url == "/redfish/v1/Systems/Self/Bios")
+        else if (url == "/redfish/v1/Systems/Self/Bios" ||
+                 url == "/redfish/v1/Systems/1/Bios")
         {
-            // The upload is kept for the record, but it must not be offered
-            // back as desired settings: the BIOS applies any attributes it
-            // reads here and reboots, so echoing its own push makes it
-            // reboot on every boot.
-            body = R"({"@odata.id":"/redfish/v1/Systems/Self/Bios",)"
-                   R"("Id":"Bios","Name":"BIOS Configuration Current "
-                   R"(Settings","AttributeRegistry":"BiosAttributeRegistry",)"
-                   R"("Attributes":{}})";
+            if (sync && store.awaitingPush && !liteRestorePending())
+            {
+                // The old root responder shape: no Attributes member. This
+                // invites the BIOS to upload its current setup payload.
+                body = R"({"@odata.id":")" + url + R"("})";
+            }
+            else if (sync)
+            {
+                // Sync-safe: no stored attributes are served back. The BIOS
+                // sees no desired settings and therefore does not apply our
+                // copy or enter the reset loop.
+                body = liteCurrentBiosResponse(url);
+            }
+            else
+            {
+                body = R"({"@odata.id":"/redfish/v1/Systems/Self/Bios",)"
+                       R"("Id":"Bios","Name":"BIOS Configuration Current "
+                       R"(Settings","AttributeRegistry":"BiosAttributeRegistry",)"
+                       R"("Attributes":{}})";
+            }
         }
         else if (url == "/redfish/v1/Registries")
         {
@@ -939,15 +1260,26 @@ void serveLiteRest()
             body = bootOptionsCollection();
         }
         else if (url == "/redfish/v1/Systems/Self/Bios/SD" ||
-                 url == "/redfish/v1/Systems/Self/Bios/Actions/"
+                 url == "/redfish/v1/Systems/1/Bios/SD")
+        {
+            body = sync ? litePendingBiosResponse(
+                              url, "SD", "BIOS Configuration Pending Settings")
+                        : std::string{};
+        }
+        else if (url == "/redfish/v1/bios/defaultSD")
+        {
+            body = sync ? litePendingBiosResponse(
+                              url, "defaultSD",
+                              "BIOS Configuration Default Pending Settings")
+                        : std::string{};
+        }
+        else if (url == "/redfish/v1/Systems/Self/Bios/Actions/"
                          "Bios.ChangePassword" ||
                  url == "/redfish/v1/Systems/Self/Bios/Actions/"
-                         "Bios.ResetBios" ||
-                 url == "/redfish/v1/bios/defaultSD")
+                         "Bios.ResetBios")
         {
-            // Stock returns the pending value from Redis; with nothing
-            // pending the body is empty. A stub object here makes the BIOS
-            // try to import it as a password and loop.
+            // Keep the password/reset action bodies empty; a stub object is
+            // imported by this BIOS as a password and causes retries.
             body.clear();
         }
         else if (url.rfind("/redfish/v1/Systems/Self/BootOptions/", 0) == 0)
@@ -977,11 +1309,13 @@ void serveLiteRest()
     }
     else if (method == 1)
     {
-        if (endsWith(url, "/Systems/Self/Bios"))
+        if (endsWith(url, "/Systems/Self/Bios") ||
+            endsWith(url, "/Systems/1/Bios"))
         {
             if (!decoded.empty() && decoded[0] == '{')
             {
                 store.biosSettings = decoded;
+                store.receivedSettings = true;
             }
         }
         else if (endsWith(url, "/Registries/BiosAttributeRegistry.json"))
@@ -989,11 +1323,15 @@ void serveLiteRest()
             if (!decoded.empty() && decoded[0] == '{')
             {
                 store.biosRegistry = decoded;
+                store.receivedRegistry = true;
             }
         }
         else if (url == "/redfish/v1/BiosStaticFiles")
         {
+            store.staticFiles.erase("SetupData.xml");
             storeMultipartFiles(decoded);
+            store.receivedSetupData =
+                store.staticFiles.contains("SetupData.xml");
         }
         else if (endsWith(url, "/Systems/Self/BootOptions"))
         {
@@ -1001,13 +1339,37 @@ void serveLiteRest()
             if (!id.empty())
             {
                 store.bootOptions[id] = decoded;
+                store.receivedBootOptions = true;
             }
         }
+        if (liteRestorePending() && liteRestoreApplied(decoded) &&
+            (endsWith(url, "/Systems/Self/Bios") ||
+             endsWith(url, "/Systems/1/Bios")))
+        {
+            // The BIOS applied the operator-requested restore and pushed its
+            // new current settings. Clear the pending restore instead of
+            // offering it again on the next boot.
+            if (::unlink(liteStorePath("restore.json").c_str()) == 0)
+            {
+                store.offeredRestore.clear();
+            }
+            store.awaitingPush = false;
+            store.syncToken = computeLiteToken();
+        }
+        else if (sync && liteFullPushComplete())
+        {
+            // A complete cycle has been captured. Subsequent GETs return an
+            // empty current attribute map, not our stored copy.
+            store.awaitingPush = false;
+            store.syncToken = computeLiteToken();
+        }
+        persistLiteStore();
         writeLe32(slot + 0x14, 0);
     }
     else if (method == 2)
     {
         store.bootPatch = decoded;
+        persistLiteStore();
         writeLe32(slot + 0x14, 0);
     }
     else if (method == 7)
@@ -1016,6 +1378,7 @@ void serveLiteRest()
         if (url.rfind(prefix, 0) == 0)
         {
             store.bootOptions.erase(url.substr(prefix.size()));
+            persistLiteStore();
         }
         writeLe32(slot + 0x14, 0);
     }
