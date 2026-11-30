@@ -418,23 +418,29 @@ DTS nodes of UARTs with status=”disabled”' ??? */
                 reg = <0x1b>;
         };
 
+        /*
+         * The in-kernel ee1004 driver only matches atmel,at30tse004a in its
+         * OF table; a bare "ee1004" compatible leaves the SPD devices
+         * unbound (no eeprom attribute) even though the legacy I2C ID table
+         * would match them.
+         */
         dimma0spd: eeprom@50 {
-                compatible = "ee1004";
+                compatible = "atmel,at30tse004a";
                 reg = <0x50>;
         };
 
         dimma1spd: eeprom@51 {
-                compatible = "ee1004";
+                compatible = "atmel,at30tse004a";
                 reg = <0x51>;
         };
 
         dimmb0spd: eeprom@52 {
-                compatible = "ee1004";
+                compatible = "atmel,at30tse004a";
                 reg = <0x52>;
         };
 
         dimmb1spd: eeprom@53 {
-                compatible = "ee1004";
+                compatible = "atmel,at30tse004a";
                 reg = <0x53>;
         };
         /* XXX TODO: 0x30 0x35 */
