@@ -31,6 +31,7 @@
 
 #include <lzma.h>
 #include <nlohmann/json.hpp>
+#include <mc12/host_interface.hpp>
 
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -681,6 +682,9 @@ struct LiteStore
     // returned with no attributes, so the BIOS never applies our copy back.
     bool awaitingPush = true;
     std::string offeredRestore;
+    std::string firmwareOwner;
+    std::string firmwareGeneration;
+    bool firmwareTransferComplete = false;
     bool receivedSettings = false;
     bool receivedRegistry = false;
     bool receivedSetupData = false;
@@ -857,6 +861,41 @@ void persistLiteStore()
     for (const auto& [id, data] : store.bootOptions)
     {
         writeLiteText(liteStorePath("boot-options/" + liteSafeName(id)), data);
+    }
+}
+
+// Firmware completion is a lifecycle signal, independent of full capture.
+// Only mode 4 or the authenticated stock Snapshot endpoint acknowledges it.
+void observeFirmwareTransfer()
+{
+    LiteStore& store = liteStore();
+    const auto state = mc12::hostif::readState();
+    if (!state || !state->enabled || state->transferGeneration.empty())
+    {
+        store.firmwareOwner.clear();
+        store.firmwareGeneration.clear();
+        store.firmwareTransferComplete = false;
+        return;
+    }
+    const bool fresh = store.firmwareOwner != state->owner ||
+                       store.firmwareGeneration != state->transferGeneration;
+    if (fresh)
+    {
+        store.firmwareOwner = state->owner;
+        store.firmwareGeneration = state->transferGeneration;
+        store.awaitingPush = true;
+        store.receivedSettings = false;
+        store.receivedRegistry = false;
+        store.receivedSetupData = false;
+        store.receivedBootOptions = false;
+    }
+    if (fresh || store.firmwareTransferComplete != state->biosInventoryTransferComplete)
+    {
+        store.firmwareTransferComplete = state->biosInventoryTransferComplete;
+        writeLiteText(liteStorePath("firmware-transfer.json"),
+            nlohmann::json{{"owner", store.firmwareOwner},
+                           {"generation", store.firmwareGeneration},
+                           {"BIOSInventoryTransferComplete", store.firmwareTransferComplete}}.dump());
     }
 }
 
@@ -1148,6 +1187,7 @@ void serveLiteRest()
         return;
     }
     loadLiteStore();
+    observeFirmwareTransfer();
     const bool sync = liteSyncEnabled();
     uint8_t* base = static_cast<uint8_t*>(map);
     uint8_t* slot = base + 0x2500;
@@ -1196,7 +1236,8 @@ void serveLiteRest()
     {
         if (url == "/redfish/v1/")
         {
-            if (sync && !liteRestorePending())
+            if (sync && !liteRestorePending() &&
+                store.firmwareGeneration.empty())
             {
                 // Each driver cycle starts with the service root. Invite a
                 // fresh push for this cycle; after the full push the current
@@ -1227,7 +1268,8 @@ void serveLiteRest()
         else if (url == "/redfish/v1/Systems/Self/Bios" ||
                  url == "/redfish/v1/Systems/1/Bios")
         {
-            if (sync && store.awaitingPush && !liteRestorePending())
+            if (sync && store.awaitingPush && !store.firmwareTransferComplete &&
+                !liteRestorePending())
             {
                 // The old root responder shape: no Attributes member. This
                 // invites the BIOS to upload its current setup payload.

@@ -1,0 +1,12 @@
+[Unit]
+Description=Restrict the automatic BIOS access address to the internal interface
+Before=bmcweb.service
+
+[Service]
+Type=oneshot
+ExecStartPre=/usr/bin/rm -f /run/mc12-host-interface-firewall.ready
+ExecStart=/usr/sbin/nft -f /usr/share/mc12-host-interface/firewall.nft
+ExecStartPost=/usr/bin/touch /run/mc12-host-interface-firewall.ready
+ExecStopPost=/usr/bin/rm -f /run/mc12-host-interface-firewall.ready
+RemainAfterExit=yes
+# Retain the ingress rule on stop: removing it would open an authentication bypass.

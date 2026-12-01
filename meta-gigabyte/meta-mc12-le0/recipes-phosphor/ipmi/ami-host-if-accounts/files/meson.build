@@ -13,6 +13,9 @@ project(
 ipmid_dep = dependency('libipmid')
 phosphor_logging_dep = dependency('phosphor-logging')
 sdbusplus_dep = dependency('sdbusplus')
+openssl_dep = dependency('openssl')
+nlohmann_json_dep = dependency('nlohmann_json')
+boost_dep = dependency('boost', modules: ['context', 'coroutine'])
 
 shared_module(
   'ami-host-if-accounts',
@@ -22,6 +25,9 @@ shared_module(
     ipmid_dep,
     phosphor_logging_dep,
     sdbusplus_dep,
+    openssl_dep,
+    nlohmann_json_dep,
+    boost_dep,
   ],
   install: true,
   install_dir: get_option('libdir') / 'ipmid-providers',

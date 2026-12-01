@@ -1,0 +1,6 @@
+# Only the policy is persistent. Firmware credentials/verifiers live in /run.
+/xyz/openbmc_project/control/host0/automatic_bios_access:
+    - Interface: xyz.openbmc_project.Object.Enable
+      Properties:
+          Enabled:
+              Default: 'true'

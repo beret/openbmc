@@ -16,10 +16,9 @@ DISTROOVERRIDES .= ":df-mc12-le0-bringup"
 
 # The host-facing stack (ami-smbios, dimm-inventory, host-if-gadget,
 # smbios-mdr) is validated on hardware and part of the default image now.
-# The diagnostic tracer and optional host-interface credentials stay opt-in:
-# full request bodies and bootstrap accounts are not meant for shipped images.
-# Optional host-interface bootstrap credentials, separate from the shared-
-# window lite-REST capture path.
+# Diagnostics and automatic BIOS access remain bring-up-only. BIOS access
+# defaults on within this profile, is administrator-switchable, and uses
+# RAM-only credentials. Host/OS bootstrap accounts are not supported.
 IMAGE_INSTALL:append = " \
     ami-smbios-trace \
     ami-host-if-accounts \

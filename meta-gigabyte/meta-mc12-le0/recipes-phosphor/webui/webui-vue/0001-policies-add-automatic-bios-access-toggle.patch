@@ -1,0 +1,462 @@
+From: OpenBMC <openbmc@lists.ozlabs.org>
+Subject: [PATCH] policies: expose automatic BIOS access control
+
+Expose the optional Gigabyte AccountService policy in Security and access
+Policies. Only render a boolean returned by the service, restrict changes
+to administrator sessions, and report request failures without assuming
+that automatic firmware access is enabled.
+
+The MC12-LE0 bring-up image is the only consumer of this OEM policy.
+
+Upstream-Status: Inappropriate [MC12-LE0 bring-up OEM policy]
+Agent/generator: Oh My Pi harness, model openrouter/openai/gpt-6.1-sol
+
+---
+diff --git a/src/locales/en-US.json b/src/locales/en-US.json
+index 7b0515e..af549cd 100644
+--- a/src/locales/en-US.json
++++ b/src/locales/en-US.json
+@@ -804,6 +804,8 @@
+         }
+     },
+     "pagePolicies": {
++        "automaticBiosAccess": "Automatic BIOS access",
++        "automaticBiosAccessDescription": "Allow the host BIOS to obtain temporary BMC access credentials over the internal host interface. Disabling revokes current BIOS credentials and sessions.",
+         "basicAuth": "HTTP Basic authentication",
+         "basicAuthDescription": "Allow authentication to the Redfish/HTTPS interface using HTTP Basic Auth.",
+         "ipmi": "Network IPMI (out-of-band IPMI)",
+@@ -813,6 +815,10 @@
+         "ssh": "BMC shell (via SSH)",
+         "sshDescription": "Allow access to shell sessions via SSH, through port 22 on the BMC.",
+         "toast": {
++            "errorAutomaticBiosAccessLoad": "Unable to load the automatic BIOS access setting.",
++            "errorAutomaticBiosAccessSave": "Unable to update the automatic BIOS access setting.",
++            "successAutomaticBiosAccessEnabled": "Automatic BIOS access enabled.",
++            "successAutomaticBiosAccessDisabled": "Automatic BIOS access disabled. Current BIOS credentials and sessions have been revoked.",
+             "errorBasicAuthDisabled": "Error disabling Basic Auth security setting.",
+             "errorBasicAuthEnabled": "Error enabling Basic Auth security setting.",
+             "errorIpmiDisabled": "Error disabling IPMI security setting.",
+diff --git a/src/store/modules/SecurityAndAccess/PoliciesStore.js b/src/store/modules/SecurityAndAccess/PoliciesStore.js
+index fd3bdc7..00f6d8b 100644
+--- a/src/store/modules/SecurityAndAccess/PoliciesStore.js
++++ b/src/store/modules/SecurityAndAccess/PoliciesStore.js
+@@ -11,6 +11,7 @@ const PoliciesStore = {
+     sessionTimeoutValue: null,
+     basicAuthEnabled: false,
+     basicAuthSupported: false,
++    automaticBiosAccess: null,
+   },
+   getters: {
+     sshProtocolEnabled: (state) => state.sshProtocolEnabled,
+@@ -20,6 +21,7 @@ const PoliciesStore = {
+     getSessionTimeoutValue: (state) => state.sessionTimeoutValue,
+     basicAuthEnabled: (state) => state.basicAuthEnabled,
+     basicAuthSupported: (state) => state.basicAuthSupported,
++    automaticBiosAccess: (state) => state.automaticBiosAccess,
+   },
+   mutations: {
+     setSshProtocolEnabled: (state, sshProtocolEnabled) =>
+@@ -32,11 +34,47 @@ const PoliciesStore = {
+       (state.basicAuthEnabled = basicAuthEnabled),
+     setBasicAuthSupported: (state, basicAuthSupported) =>
+       (state.basicAuthSupported = basicAuthSupported),
++    setAutomaticBiosAccess: (state, automaticBiosAccess) =>
++      (state.automaticBiosAccess = automaticBiosAccess),
+     setSessionTimeoutValue(state, sessionTimeoutValue) {
+       state.sessionTimeoutValue = sessionTimeoutValue;
+     },
+   },
+   actions: {
++    async getAutomaticBiosAccess({ commit }) {
++      // Do not retain a stale value if support disappears or the request fails.
++      commit('setAutomaticBiosAccess', null);
++      try {
++        const { data } = await api.get('/redfish/v1/AccountService');
++        const enabled = data?.Oem?.Gigabyte?.AutomaticBiosAccess;
++        if (typeof enabled === 'boolean') {
++          commit('setAutomaticBiosAccess', enabled);
++        }
++      } catch {
++        throw new Error(
++          i18n.global.t('pagePolicies.toast.errorAutomaticBiosAccessLoad'),
++        );
++      }
++    },
++    async saveAutomaticBiosAccess({ commit, state }, enabled) {
++      const previous = state.automaticBiosAccess;
++      commit('setAutomaticBiosAccess', enabled);
++      try {
++        await api.patch('/redfish/v1/AccountService', {
++          Oem: { Gigabyte: { AutomaticBiosAccess: enabled } },
++        });
++        return i18n.global.t(
++          enabled
++            ? 'pagePolicies.toast.successAutomaticBiosAccessEnabled'
++            : 'pagePolicies.toast.successAutomaticBiosAccessDisabled',
++        );
++      } catch {
++        commit('setAutomaticBiosAccess', previous);
++        throw new Error(
++          i18n.global.t('pagePolicies.toast.errorAutomaticBiosAccessSave'),
++        );
++      }
++    },
+     async getNetworkProtocolStatus({ commit }) {
+       return await api
+         .get(`${await this.dispatch('global/getBmcPath')}/NetworkProtocol`)
+diff --git a/src/views/SecurityAndAccess/Policies/Policies.vue b/src/views/SecurityAndAccess/Policies/Policies.vue
+index b168a8b..d924512 100644
+--- a/src/views/SecurityAndAccess/Policies/Policies.vue
++++ b/src/views/SecurityAndAccess/Policies/Policies.vue
+@@ -53,6 +53,41 @@
+             </b-form-checkbox>
+           </b-col>
+         </b-row>
++        <b-row
++          v-if="automaticBiosAccess !== null"
++          class="setting-section"
++          data-test-id="policies-automatic-bios-access"
++        >
++          <b-col class="d-flex align-items-center justify-content-between">
++            <dl class="mt-3 me-3 w-75">
++              <dt>{{ $t('pagePolicies.automaticBiosAccess') }}</dt>
++              <dd id="automatic-bios-access-description">
++                {{ $t('pagePolicies.automaticBiosAccessDescription') }}
++              </dd>
++            </dl>
++            <b-form-checkbox
++              id="automaticBiosAccessSwitch"
++              :model-value="automaticBiosAccess"
++              :disabled="
++                !hasAdminPrivilege ||
++                automaticBiosAccessLoading ||
++                automaticBiosAccessSaving
++              "
++              aria-describedby="automatic-bios-access-description"
++              data-test-id="policies-toggle-automatic-bios-access"
++              switch
++              @update:model-value="changeAutomaticBiosAccess"
++            >
++              <span class="visually-hidden-focusable">
++                {{ $t('pagePolicies.automaticBiosAccess') }}
++              </span>
++              <span v-if="automaticBiosAccess">
++                {{ $t('global.status.enabled') }}
++              </span>
++              <span v-else>{{ $t('global.status.disabled') }}</span>
++            </b-form-checkbox>
++          </b-col>
++        </b-row>
+         <b-row v-if="basicAuthSupported" class="setting-section">
+           <b-col class="d-flex align-items-center justify-content-between">
+             <dl class="mt-3 me-3 w-75">
+@@ -165,6 +200,7 @@ import PageTitle from '@/components/Global/PageTitle';
+ import LoadingBarMixin from '@/components/Mixins/LoadingBarMixin';
+ import BVToastMixin from '@/components/Mixins/BVToastMixin';
+ import i18n from '@/i18n';
++import { usePrivilegeCheck } from '@/components/Composables/usePrivilegeCheck';
+ 
+ export default {
+   name: 'Policies',
+@@ -174,8 +210,14 @@ export default {
+     this.hideLoader();
+     next();
+   },
++  setup() {
++    const { hasAdminPrivilege } = usePrivilegeCheck();
++    return { hasAdminPrivilege };
++  },
+   data() {
+     return {
++      automaticBiosAccessLoading: true,
++      automaticBiosAccessSaving: false,
+       modifySSHPolicyDisabled:
+         import.meta.env.VITE_MODIFY_SSH_POLICY_DISABLED === 'true',
+       sessionTimeOutOptions: [
+@@ -207,6 +249,9 @@ export default {
+     };
+   },
+   computed: {
++    automaticBiosAccess() {
++      return this.$store.getters['policies/automaticBiosAccess'];
++    },
+     sshProtocolState() {
+       return this.$store.getters['policies/sshProtocolEnabled'];
+     },
+@@ -236,9 +281,36 @@ export default {
+       this.$store.dispatch('policies/getNetworkProtocolStatus'),
+       this.$store.dispatch('policies/getSessionTimeout'),
+       this.$store.dispatch('policies/getBasicAuth'),
++      this.$store
++        .dispatch('policies/getAutomaticBiosAccess')
++        .catch(({ message }) => this.errorToast(message))
++        .finally(() => {
++          this.automaticBiosAccessLoading = false;
++        }),
+     ]).finally(() => this.endLoader());
+   },
+   methods: {
++    changeAutomaticBiosAccess(enabled) {
++      if (
++        !this.hasAdminPrivilege ||
++        this.automaticBiosAccessLoading ||
++        this.automaticBiosAccessSaving ||
++        this.automaticBiosAccess === null ||
++        enabled === this.automaticBiosAccess
++      ) {
++        return;
++      }
++      this.automaticBiosAccessSaving = true;
++      this.startLoader();
++      this.$store
++        .dispatch('policies/saveAutomaticBiosAccess', enabled)
++        .then((message) => this.successToast(message))
++        .catch(({ message }) => this.errorToast(message))
++        .finally(() => {
++          this.automaticBiosAccessSaving = false;
++          this.endLoader();
++        });
++    },
+     changeBasicAuthState(state) {
+       this.$store
+         .dispatch(
+diff --git a/tests/unit/views/SecurityAndAccess/Policies/Policies.spec.js b/tests/unit/views/SecurityAndAccess/Policies/Policies.spec.js
+new file mode 100644
+index 0000000..6e9de4e
+--- /dev/null
++++ b/tests/unit/views/SecurityAndAccess/Policies/Policies.spec.js
+@@ -0,0 +1,234 @@
++import { flushPromises, mount } from '@vue/test-utils';
++import { BFormCheckbox } from 'bootstrap-vue-next';
++import { createStore } from 'vuex';
++import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
++import Policies from '@/views/SecurityAndAccess/Policies/Policies.vue';
++import PoliciesStore from '@/store/modules/SecurityAndAccess/PoliciesStore';
++import api from '@/store/api';
++import i18n from '@/i18n';
++import { bootstrapStubs } from '../../../testUtils';
++
++const { successToast, errorToast } = vi.hoisted(() => ({
++  successToast: vi.fn(),
++  errorToast: vi.fn(),
++}));
++
++vi.mock('@/components/Mixins/BVToastMixin', () => ({
++  default: { methods: { successToast, errorToast } },
++}));
++vi.mock('@/store/api', () => ({
++  default: { get: vi.fn(), patch: vi.fn() },
++}));
++
++const section = '[data-test-id="policies-automatic-bios-access"]';
++const toggle = '#automaticBiosAccessSwitch';
++const accountService = '/redfish/v1/AccountService';
++const response = (enabled) => ({
++  data: { Oem: { Gigabyte: { AutomaticBiosAccess: enabled } } },
++});
++
++function deferred() {
++  let resolve;
++  let reject;
++  const promise = new Promise((resolvePromise, rejectPromise) => {
++    resolve = resolvePromise;
++    reject = rejectPromise;
++  });
++  return { promise, resolve, reject };
++}
++
++describe('Policies automatic BIOS access', () => {
++  let wrapper;
++  let store;
++
++  function mountPolicies(role = 'Administrator') {
++    store = createStore({
++      modules: {
++        global: {
++          namespaced: true,
++          state: () => ({ sessionRole: role }),
++          getters: { sessionRole: (state) => state.sessionRole },
++        },
++        policies: {
++          ...PoliciesStore,
++          state: () => ({ ...PoliciesStore.state }),
++          actions: {
++            ...PoliciesStore.actions,
++            getBiosStatus: async () => {},
++            getNetworkProtocolStatus: async () => {},
++            getSessionTimeout: async () => {},
++            getBasicAuth: async () => {},
++          },
++        },
++      },
++    });
++    wrapper = mount(Policies, {
++      global: {
++        plugins: [store],
++        components: { BFormCheckbox },
++        mocks: { $t: (key) => i18n.global.t(key) },
++        stubs: {
++          ...bootstrapStubs,
++          PageTitle: true,
++          'b-form-checkbox': false,
++        },
++      },
++    });
++    return wrapper;
++  }
++
++  beforeEach(() => {
++    vi.clearAllMocks();
++    api.get.mockResolvedValue(response(true));
++    api.patch.mockResolvedValue({});
++  });
++
++  afterEach(() => {
++    wrapper?.unmount();
++  });
++
++  it.each([true, false])('renders the confirmed server value %s', async (enabled) => {
++    api.get.mockResolvedValue(response(enabled));
++    mountPolicies();
++    await flushPromises();
++
++    expect(api.get).toHaveBeenCalledWith(accountService);
++    expect(wrapper.find(toggle).element.checked).toBe(enabled);
++    expect(wrapper.find(toggle).element.disabled).toBe(false);
++    expect(wrapper.find(section).text()).toContain('Automatic BIOS access');
++    expect(wrapper.find(section).text()).toContain(
++      'Allow the host BIOS to obtain temporary BMC access credentials over the internal host interface. Disabling revokes current BIOS credentials and sessions.',
++    );
++    expect(wrapper.find(toggle).attributes('aria-describedby')).toBe(
++      'automatic-bios-access-description',
++    );
++  });
++
++  it('does not offer a default value while loading', async () => {
++    const request = deferred();
++    api.get.mockReturnValue(request.promise);
++    mountPolicies();
++
++    expect(wrapper.find(section).exists()).toBe(false);
++    expect(api.patch).not.toHaveBeenCalled();
++    request.resolve(response(false));
++    await flushPromises();
++    expect(wrapper.find(toggle).element.checked).toBe(false);
++  });
++
++  it.each([
++    {},
++    { Oem: {} },
++    { Oem: { Gigabyte: {} } },
++    { Oem: { Gigabyte: { AutomaticBiosAccess: null } } },
++    { Oem: { Gigabyte: { AutomaticBiosAccess: 'true' } } },
++  ])('hides the setting without a boolean OEM property: %j', async (data) => {
++    api.get.mockResolvedValue({ data });
++    mountPolicies();
++    await flushPromises();
++
++    expect(wrapper.find(section).exists()).toBe(false);
++    expect(errorToast).not.toHaveBeenCalled();
++    expect(api.patch).not.toHaveBeenCalled();
++  });
++
++  it('reports a GET failure without exposing an assumed enabled setting', async () => {
++    api.get.mockRejectedValue(new Error('request failed'));
++    mountPolicies();
++    await flushPromises();
++
++    expect(wrapper.find(section).exists()).toBe(false);
++    expect(errorToast).toHaveBeenCalledWith(
++      'Unable to load the automatic BIOS access setting.',
++    );
++    expect(api.patch).not.toHaveBeenCalled();
++  });
++
++  it('clears a previously fetched value before reloading and after failure', async () => {
++    mountPolicies();
++    await flushPromises();
++    expect(wrapper.find(toggle).element.checked).toBe(true);
++
++    const request = deferred();
++    api.get.mockReturnValue(request.promise);
++    const reload = store.dispatch('policies/getAutomaticBiosAccess');
++    const failure = expect(reload).rejects.toThrow(
++      'Unable to load the automatic BIOS access setting.',
++    );
++    await wrapper.vm.$nextTick();
++    expect(wrapper.find(section).exists()).toBe(false);
++    request.reject(new Error('request failed'));
++    await failure;
++    await flushPromises();
++    expect(wrapper.find(section).exists()).toBe(false);
++  });
++
++  it.each(['Operator', 'ReadOnly', null])(
++    'shows a read-only setting for session role %s',
++    async (role) => {
++      mountPolicies(role);
++      await flushPromises();
++
++      expect(wrapper.find(section).exists()).toBe(true);
++      expect(wrapper.find(toggle).element.disabled).toBe(true);
++      await wrapper.find(toggle).setValue(false);
++      expect(api.patch).not.toHaveBeenCalled();
++    },
++  );
++
++  it.each([true, false])(
++    'allows an administrator to change %s to its opposite',
++    async (enabled) => {
++      api.get.mockResolvedValue(response(enabled));
++      mountPolicies();
++      await flushPromises();
++      await wrapper.find(toggle).setValue(!enabled);
++      await flushPromises();
++
++      expect(api.patch).toHaveBeenCalledExactlyOnceWith(accountService, {
++        Oem: { Gigabyte: { AutomaticBiosAccess: !enabled } },
++      });
++      expect(wrapper.find(toggle).element.checked).toBe(!enabled);
++      expect(wrapper.find(toggle).element.disabled).toBe(false);
++      expect(successToast).toHaveBeenCalledWith(
++        enabled
++          ? 'Automatic BIOS access disabled. Current BIOS credentials and sessions have been revoked.'
++          : 'Automatic BIOS access enabled.',
++      );
++    },
++  );
++
++  it('disables the control while saving and restores it when the request completes', async () => {
++    const request = deferred();
++    api.patch.mockReturnValue(request.promise);
++    mountPolicies();
++    await flushPromises();
++    await wrapper.find(toggle).setValue(false);
++
++    expect(wrapper.find(toggle).element.disabled).toBe(true);
++    expect(successToast).not.toHaveBeenCalled();
++    request.resolve({});
++    await flushPromises();
++    expect(wrapper.find(toggle).element.disabled).toBe(false);
++    expect(wrapper.find(toggle).element.checked).toBe(false);
++  });
++
++  it.each([true, false])(
++    'restores the confirmed value %s and reports a failed PATCH',
++    async (enabled) => {
++      api.get.mockResolvedValue(response(enabled));
++      api.patch.mockRejectedValue(new Error('request failed'));
++      mountPolicies();
++      await flushPromises();
++      await wrapper.find(toggle).setValue(!enabled);
++      await flushPromises();
++
++      expect(wrapper.find(toggle).element.checked).toBe(enabled);
++      expect(wrapper.find(toggle).element.disabled).toBe(false);
++      expect(errorToast).toHaveBeenCalledWith(
++        'Unable to update the automatic BIOS access setting.',
++      );
++      expect(successToast).not.toHaveBeenCalled();
++    },
++  );
++});

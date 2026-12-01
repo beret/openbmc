@@ -1,0 +1,1392 @@
+Subject: [PATCH] mc12: add policy-controlled RAM-only automatic BIOS access
+
+Authenticate HostAutoFW using volatile salted verifiers and generation-bound
+Operator sessions, never Unix accounts or persistent session storage. Reject
+host/OS bootstrap and enforce socket endpoints plus the kernel ingress boundary.
+Expose the persistent administrator AutomaticBiosAccess policy and stock
+configuredbsnapshot lifecycle handshake, with acknowledged revocation.
+Add focused security/lifecycle tests and avoid credential-bearing debug logs.
+
+Upstream-Status: Inappropriate [MC12 board-specific bring-up integration]
+Agent/generator: Oh My Pi harness, model openrouter/openai/gpt-6.1-sol.
+
+---
+diff --git a/config/meson.build b/config/meson.build
+--- a/config/meson.build
++++ b/config/meson.build
+@@ -21,6 +21,7 @@
+     'insecure-ignore-content-type',
+     'insecure-push-style-notification',
+     'kvm',
++    'mc12-host-interface',
+     'mutual-tls-auth',
+     'redfish',
+     'redfish-aggregation',
+diff --git a/features/webui_login/login_routes.hpp b/features/webui_login/login_routes.hpp
+--- a/features/webui_login/login_routes.hpp
++++ b/features/webui_login/login_routes.hpp
+@@ -80,6 +80,12 @@
+         return;
+     }
+ 
++    if (mc12::bmcweb::isReservedUser(*userStr))
++    {
++        asyncResp->res.result(boost::beast::http::status::unauthorized);
++        return;
++    }
++
+     int pamrc = pamAuthenticateUser(*userStr, *passStr, std::nullopt);
+     bool isConfigureSelfOnly = pamrc == PAM_NEW_AUTHTOK_REQD;
+     if ((pamrc != PAM_SUCCESS) && !isConfigureSelfOnly)
+diff --git a/http/http2_connection.hpp b/http/http2_connection.hpp
+--- a/http/http2_connection.hpp
++++ b/http/http2_connection.hpp
+@@ -72,11 +72,12 @@
+         boost::asio::ssl::stream<Adaptor>&& adaptorIn, Handler* handlerIn,
+         std::function<std::string()>& getCachedDateStrF, HttpType httpTypeIn,
+         const std::shared_ptr<persistent_data::UserSession>& mtlsSessionIn,
+-        boost::asio::ip::address ipIn) :
++        boost::asio::ip::address ipIn,
++        boost::asio::ip::address localAddressIn = {}) :
+         httpType(httpTypeIn), adaptor(std::move(adaptorIn)),
+         ngSession(initializeNghttp2Session()), handler(handlerIn),
+         getCachedDateStr(getCachedDateStrF), mtlsSession(mtlsSessionIn),
+-        ip(std::move(ipIn))
++        ip(std::move(ipIn)), localAddress(std::move(localAddressIn))
+     {}
+ 
+     void start()
+@@ -335,7 +336,8 @@
+         if constexpr (!BMCWEB_INSECURE_DISABLE_AUTH)
+         {
+             thisReq.session = authentication::authenticate(
+-                ip, asyncResp->res, thisReq.method(), thisReq.req, mtlsSession);
++                ip, asyncResp->res, thisReq.method(), thisReq.req, mtlsSession,
++                localAddress);
+             if (!authentication::isOnAllowlist(thisReq.url().path(),
+                                                thisReq.method()) &&
+                 thisReq.session == nullptr)
+@@ -356,6 +358,7 @@
+             asyncResp->res.setExpectedEtag(expectedEtag);
+         }
+         it->second.req->ipAddress = ip;
++        it->second.req->localAddress = localAddress;
+         handler->handle(it->second.req, asyncResp);
+         return 0;
+     }
+@@ -483,8 +486,7 @@
+         std::string_view valueSv(reinterpret_cast<const char*>(value.data()),
+                                  value.size());
+ 
+-        BMCWEB_LOG_DEBUG("on_header_callback name: {} value {}", nameSv,
+-                         valueSv);
++        BMCWEB_LOG_DEBUG("on_header_callback name: {}", nameSv);
+         if (frame.hd.type != NGHTTP2_HEADERS)
+         {
+             return 0;
+@@ -722,6 +724,7 @@
+ 
+     std::shared_ptr<persistent_data::UserSession> mtlsSession;
+     boost::asio::ip::address ip;
++    boost::asio::ip::address localAddress;
+ 
+     using std::enable_shared_from_this<
+         HTTP2Connection<Adaptor, Handler>>::shared_from_this;
+diff --git a/http/http_connection.hpp b/http/http_connection.hpp
+--- a/http/http_connection.hpp
++++ b/http/http_connection.hpp
+@@ -300,7 +300,7 @@
+     {
+         auto http2 = std::make_shared<HTTP2Connection<Adaptor, Handler>>(
+             std::move(adaptor), handler, getCachedDateStr, httpType,
+-            mtlsSession, ip);
++            mtlsSession, ip, localAddress);
+         if (http2settings.empty())
+         {
+             http2->start();
+@@ -404,6 +404,13 @@
+         acceptEncoding = req->getHeaderValue(field::accept_encoding);
+         // Fetch the client IP address
+         req->ipAddress = ip;
++        req->localAddress = localAddress;
++        // A credential owner can exit while the request body is being read.
++        if (req->session != nullptr &&
++            !mc12::bmcweb::validateSession(*req->session, localAddress, ip))
++        {
++            req->session = nullptr;
++        }
+ 
+         // Check for HTTP version 1.1.
+         if (req->version() == 11)
+@@ -534,6 +541,11 @@
+             return;
+         }
+         ip = endpoint.address();
++        endpoint = boost::beast::get_lowest_layer(adaptor).local_endpoint(ec);
++        if (!ec)
++        {
++            localAddress = endpoint.address();
++        }
+     }
+ 
+     void disableAuth()
+@@ -647,7 +659,7 @@
+         {
+             boost::beast::http::verb method = value.method();
+             userSession = authentication::authenticate(
+-                ip, res, method, value.base(), mtlsSession);
++                ip, res, method, value.base(), mtlsSession, localAddress);
+         }
+ 
+         if (!handleContentLengthError())
+@@ -957,6 +969,7 @@
+     Handler* handler;
+ 
+     boost::asio::ip::address ip;
++    boost::asio::ip::address localAddress;
+ 
+     // Making this a std::optional allows it to be efficiently destroyed and
+     // re-created on Connection reset
+diff --git a/http/http_request.hpp b/http/http_request.hpp
+--- a/http/http_request.hpp
++++ b/http/http_request.hpp
+@@ -37,6 +37,7 @@
+ 
+   public:
+     boost::asio::ip::address ipAddress;
++    boost::asio::ip::address localAddress;
+ 
+     std::shared_ptr<persistent_data::UserSession> session;
+ 
+@@ -80,6 +81,7 @@
+         req.clear();
+         urlBase.clear();
+         ipAddress = boost::asio::ip::address();
++        localAddress = boost::asio::ip::address();
+         session = nullptr;
+         userRole = "";
+     }
+diff --git a/http/parsing.hpp b/http/parsing.hpp
+--- a/http/parsing.hpp
++++ b/http/parsing.hpp
+@@ -182,9 +182,8 @@
+     bool parse_error(std::size_t position, const std::string& lastToken,
+                      const nlohmann::json::exception& ex) override
+     {
+-        BMCWEB_LOG_WARNING(
+-            "Stopped parsing at position {}. Last token: {}. Exception: {}",
+-            position, lastToken, ex.what());
++        // Parser diagnostics may contain password or token fragments.
++        BMCWEB_LOG_WARNING("Stopped parsing JSON at position {}", position);
+         return parser.parse_error(position, lastToken, ex);
+     }
+ };
+diff --git a/http/test_stream.hpp b/http/test_stream.hpp
+--- a/http/test_stream.hpp
++++ b/http/test_stream.hpp
+@@ -25,6 +25,12 @@
+         ec = {};
+         return {};
+     }
++    // NOLINTNEXTLINE(readability-identifier-naming)
++    static endpoint local_endpoint(boost::system::error_code& ec)
++    {
++        ec = {};
++        return {};
++    }
+ };
+ 
+ } // namespace crow
+diff --git a/include/authentication.hpp b/include/authentication.hpp
+--- a/include/authentication.hpp
++++ b/include/authentication.hpp
+@@ -36,7 +36,8 @@
+ {
+ 
+ inline std::shared_ptr<persistent_data::UserSession> performBasicAuth(
+-    const boost::asio::ip::address& clientIp, std::string_view authHeader)
++    const boost::asio::ip::address& clientIp, std::string_view authHeader,
++    const boost::asio::ip::address& localAddress = {})
+ {
+     BMCWEB_LOG_DEBUG("[AuthMiddleware] Basic authentication");
+ 
+@@ -69,6 +70,35 @@
+     BMCWEB_LOG_DEBUG("[AuthMiddleware] Authenticating user: {}", user);
+     BMCWEB_LOG_DEBUG("[AuthMiddleware] User IPAddress: {}",
+                      clientIp.to_string());
++
++    if (mc12::bmcweb::isReservedUser(user))
++    {
++        auto identity = mc12::bmcweb::authenticate(
++            localAddress, clientIp, user, pass);
++        if (!identity)
++        {
++            return nullptr;
++        }
++        auto& store = persistent_data::SessionStore::getInstance();
++        store.applySessionTimeouts();
++        const std::string clientAddress = redfish::ip_util::toString(clientIp);
++        for (const auto& entry : store.authTokens)
++        {
++            const auto& existing = entry.second;
++            if (existing->sessionType == persistent_data::SessionType::Basic &&
++                existing->username == user &&
++                existing->clientIp == clientAddress &&
++                existing->mc12Identity &&
++                existing->mc12Identity->owner == identity->owner &&
++                existing->mc12Identity->generation == identity->generation)
++            {
++                return existing;
++            }
++        }
++        return store.generateUserSession(
++            user, clientIp, std::nullopt, persistent_data::SessionType::Basic,
++            false, std::move(identity));
++    }
+ 
+     int pamrc = pamAuthenticateUser(user, pass, std::nullopt);
+     bool isConfigureSelfOnly = pamrc == PAM_NEW_AUTHTOK_REQD;
+@@ -142,13 +172,11 @@
+     for (auto it = cookies.first; it != cookies.second; it++)
+     {
+         std::string_view cookieValue = it->value();
+-        BMCWEB_LOG_DEBUG("Checking cookie {}", cookieValue);
++        BMCWEB_LOG_DEBUG("Checking session cookie");
+         auto startIndex = cookieValue.find("BMCWEB-SESSION=");
+         if (startIndex == std::string::npos)
+         {
+-            BMCWEB_LOG_DEBUG(
+-                "Cookie was present, but didn't look like a session {}",
+-                cookieValue);
++            BMCWEB_LOG_DEBUG("Cookie was not a session cookie");
+             continue;
+         }
+         startIndex += sizeof("BMCWEB-SESSION=") - 1;
+@@ -201,6 +229,11 @@
+ inline std::shared_ptr<persistent_data::UserSession> performTLSAuth(
+     Response& res, const std::shared_ptr<persistent_data::UserSession>& session)
+ {
++    if (session != nullptr &&
++        (mc12::bmcweb::isReservedUser(session->username) || session->mc12Identity))
++    {
++        return nullptr;
++    }
+     if (session != nullptr)
+     {
+         res.addHeader(boost::beast::http::field::set_cookie,
+@@ -258,7 +291,8 @@
+     boost::beast::http::verb method [[maybe_unused]],
+     const boost::beast::http::header<true>& reqHeader,
+     [[maybe_unused]] const std::shared_ptr<persistent_data::UserSession>&
+-        session)
++        session,
++    const boost::asio::ip::address& localAddress = {})
+ {
+     const persistent_data::AuthConfigMethods& authMethodsConfig =
+         persistent_data::SessionStore::getInstance().getAuthMethodsConfig();
+@@ -286,7 +320,6 @@
+         }
+     }
+     std::string_view authHeader = reqHeader["Authorization"];
+-    BMCWEB_LOG_DEBUG("authHeader={}", authHeader);
+     if constexpr (BMCWEB_SESSION_AUTH)
+     {
+         if (sessionOut == nullptr && authMethodsConfig.sessionToken)
+@@ -298,11 +331,16 @@
+     {
+         if (sessionOut == nullptr && authMethodsConfig.basic)
+         {
+-            sessionOut = performBasicAuth(ipAddress, authHeader);
++            sessionOut = performBasicAuth(ipAddress, authHeader, localAddress);
+         }
+     }
+     if (sessionOut != nullptr)
+     {
++        if (!mc12::bmcweb::validateSession(*sessionOut, localAddress, ipAddress))
++        {
++            // Wrong-origin requests must not invalidate a legitimate token.
++            return nullptr;
++        }
+         return sessionOut;
+     }
+ 
+diff --git a/include/dbus_privileges.hpp b/include/dbus_privileges.hpp
+--- a/include/dbus_privileges.hpp
++++ b/include/dbus_privileges.hpp
+@@ -31,6 +31,10 @@
+     persistent_data::UserSession& session,
+     const dbus::utility::DBusPropertiesMap& userInfoMap)
+ {
++    if (mc12::bmcweb::isReservedUser(session.username) || session.mc12Identity)
++    {
++        return false;
++    }
+     std::string userRole;
+     bool remoteUser = false;
+     std::optional<bool> passwordExpired;
+@@ -77,6 +81,13 @@
+ {
+     if (req.session == nullptr)
+     {
++        return false;
++    }
++    if (!mc12::bmcweb::validateSession(
++            *req.session, req.localAddress, req.ipAddress))
++    {
++        persistent_data::SessionStore::getInstance().removeSession(req.session);
++        asyncResp->res.result(boost::beast::http::status::unauthorized);
+         return false;
+     }
+     // Get the user's privileges from the role
+@@ -194,6 +205,16 @@
+         return;
+     }
+ 
++    if (mc12::bmcweb::isReservedUser(req->session->username) ||
++        req->session->mc12Identity)
++    {
++        if (isUserPrivileged(*req, asyncResp, rule))
++        {
++            callback();
++        }
++        return;
++    }
++
+     requestUserInfo(
+         req->session->username, asyncResp,
+         [req, asyncResp, &rule, callback = std::move(callback)](
+@@ -226,6 +247,17 @@
+                         std::shared_ptr<persistent_data::UserSession>& session,
+                         std::move_only_function<void()>&& callback)
+ {
++    if (mc12::bmcweb::isReservedUser(username) || session->mc12Identity)
++    {
++        if (!mc12::bmcweb::isCurrentSession(*session))
++        {
++            asyncResp->res.result(boost::beast::http::status::unauthorized);
++            return;
++        }
++        callback();
++        return;
++    }
++
+     requestUserInfo(
+         username, asyncResp,
+         [asyncResp, session, callback = std::move(callback)](
+diff --git a/include/mc12_host_interface.hpp b/include/mc12_host_interface.hpp
+new file mode 100644
+--- /dev/null
++++ b/include/mc12_host_interface.hpp
+@@ -0,0 +1,142 @@
++// SPDX-License-Identifier: Apache-2.0
++#pragma once
++
++#include "bmcweb_config.h"
++
++#include <boost/asio/ip/address.hpp>
++
++#ifdef BMCWEB_MC12_HOST_INTERFACE_ENABLED
++#include <mc12/host_interface.hpp>
++#endif
++
++#include <sys/stat.h>
++
++#include <optional>
++#include <string>
++#include <string_view>
++
++namespace mc12::bmcweb
++{
++struct Identity
++{
++    std::string owner;
++    std::string generation;
++};
++
++// These names must never reach PAM, certificate mapping, or saved sessions,
++// including when the bring-up feature is disabled.
++inline bool isBootstrapUser(std::string_view username)
++{
++    return username == "HostAutoFW";
++}
++
++inline bool isReservedUser(std::string_view username)
++{
++    return isBootstrapUser(username) || username == "HostAutoOS";
++}
++
++inline bool isSocketOrigin(const boost::asio::ip::address& local,
++                            const boost::asio::ip::address& peer)
++{
++    if (!local.is_v4() || !peer.is_v4())
++    {
++        return false;
++    }
++    // Socket endpoints, not forwarded headers. The board must also install
++    // the prerequisite nftables usb0 ingress restriction before bmcweb starts.
++    return local.to_v4().to_uint() == 0xa9fe0011U &&
++           (peer.to_v4().to_uint() & 0xffff0000U) == 0xa9fe0000U;
++}
++
++inline bool isAllowedOrigin(const boost::asio::ip::address& local,
++                            const boost::asio::ip::address& peer)
++{
++    if (!isSocketOrigin(local, peer))
++    {
++        return false;
++    }
++    // Also protect manual starts that bypass the systemd firewall dependency.
++    struct stat marker = {};
++    return ::lstat("/run/mc12-host-interface-firewall.ready", &marker) == 0 &&
++           S_ISREG(marker.st_mode) && marker.st_uid == 0 &&
++           (marker.st_mode & (S_IWGRP | S_IWOTH)) == 0;
++}
++
++#ifdef BMCWEB_MC12_HOST_INTERFACE_ENABLED
++inline bool isCurrent(std::string_view username, const Identity& identity,
++                      const hostif::State& state)
++{
++    const hostif::Credential* credential =
++        hostif::credentialFor(state, username);
++    return state.enabled && isBootstrapUser(username) && credential != nullptr &&
++           !identity.owner.empty() && !identity.generation.empty() &&
++           state.owner == identity.owner &&
++           credential->generation == identity.generation;
++}
++#endif
++
++inline bool isCurrent(std::string_view username, const Identity& identity)
++{
++#ifdef BMCWEB_MC12_HOST_INTERFACE_ENABLED
++    std::optional<hostif::State> state = hostif::readState();
++    return state && isCurrent(username, identity, *state);
++#else
++    static_cast<void>(username);
++    static_cast<void>(identity);
++    return false;
++#endif
++}
++
++inline std::optional<Identity> authenticate(
++    const boost::asio::ip::address& local,
++    const boost::asio::ip::address& peer, std::string_view username,
++    std::string_view password)
++{
++    if (!isBootstrapUser(username) || !isAllowedOrigin(local, peer))
++    {
++        return std::nullopt;
++    }
++#ifdef BMCWEB_MC12_HOST_INTERFACE_ENABLED
++    std::optional<hostif::State> state = hostif::readState();
++    if (!state || !state->enabled)
++    {
++        return std::nullopt;
++    }
++    const hostif::Credential* credential =
++        hostif::credentialFor(*state, username);
++    if (credential == nullptr || !hostif::verifyPassword(*credential, password))
++    {
++        return std::nullopt;
++    }
++    Identity identity{state->owner, credential->generation};
++    // Do not issue a session if the owner exited or rotated during verification.
++    if (isCurrent(username, identity))
++    {
++        return identity;
++    }
++#else
++    static_cast<void>(password);
++#endif
++    return std::nullopt;
++}
++
++template <typename Session>
++inline bool isCurrentSession(const Session& session)
++{
++    if (!isReservedUser(session.username))
++    {
++        return !session.mc12Identity;
++    }
++    return isBootstrapUser(session.username) && session.mc12Identity &&
++           isCurrent(session.username, *session.mc12Identity);
++}
++
++template <typename Session>
++inline bool validateSession(const Session& session,
++                            const boost::asio::ip::address& local,
++                            const boost::asio::ip::address& peer)
++{
++    return isCurrentSession(session) &&
++           (!isBootstrapUser(session.username) || isAllowedOrigin(local, peer));
++}
++} // namespace mc12::bmcweb
+diff --git a/include/persistent_data.hpp b/include/persistent_data.hpp
+--- a/include/persistent_data.hpp
++++ b/include/persistent_data.hpp
+@@ -186,10 +186,7 @@
+                                 continue;
+                             }
+ 
+-                            BMCWEB_LOG_DEBUG("Restored session: {} {} {}",
+-                                             newSession->csrfToken,
+-                                             newSession->uniqueId,
+-                                             newSession->sessionToken);
++                            BMCWEB_LOG_DEBUG("Restored session metadata");
+                             SessionStore::getInstance().authTokens.emplace(
+                                 newSession->sessionToken, newSession);
+                         }
+@@ -364,9 +361,7 @@
+         sessions = nlohmann::json::array();
+         for (const auto& p : SessionStore::getInstance().authTokens)
+         {
+-            if (p.second->sessionType != persistent_data::SessionType::Basic &&
+-                p.second->sessionType !=
+-                    persistent_data::SessionType::MutualTLS)
++            if (p.second->isPersistent())
+             {
+                 nlohmann::json::object_t session;
+                 session["unique_id"] = p.second->uniqueId;
+diff --git a/include/sessions.hpp b/include/sessions.hpp
+--- a/include/sessions.hpp
++++ b/include/sessions.hpp
+@@ -5,6 +5,7 @@
+ #include "bmcweb_config.h"
+ 
+ #include "logging.hpp"
++#include "mc12_host_interface.hpp"
+ #include "ossl_random.hpp"
+ #include "utils/ip_utils.hpp"
+ 
+@@ -21,6 +22,7 @@
+ #include <string>
+ #include <string_view>
+ #include <unordered_map>
++#include <utility>
+ #include <vector>
+ 
+ namespace persistent_data
+@@ -54,6 +56,14 @@
+     bool isConfigureSelfOnly = false;
+     std::string userRole;
+     std::vector<std::string> userGroups;
++    std::optional<mc12::bmcweb::Identity> mc12Identity;
++
++    bool isPersistent() const
++    {
++        return !mc12::bmcweb::isReservedUser(username) && !mc12Identity &&
++               sessionType != SessionType::Basic &&
++               sessionType != SessionType::MutualTLS;
++    }
+ 
+     // There are two sources of truth for isConfigureSelfOnly:
+     //  1. When pamAuthenticateUser() returns PAM_NEW_AUTHTOK_REQD.
+@@ -131,6 +141,11 @@
+         {
+             BMCWEB_LOG_DEBUG("Session missing required security "
+                              "information, refusing to restore");
++            return nullptr;
++        }
++
++        if (mc12::bmcweb::isReservedUser(userSession->username))
++        {
+             return nullptr;
+         }
+ 
+@@ -264,8 +279,17 @@
+     std::shared_ptr<UserSession> generateUserSession(
+         std::string_view username, const boost::asio::ip::address& clientIp,
+         const std::optional<std::string>& clientId, SessionType sessionType,
+-        bool isConfigureSelfOnly = false)
+-    {
++        bool isConfigureSelfOnly = false,
++        std::optional<mc12::bmcweb::Identity> mc12Identity = std::nullopt)
++    {
++        const bool bootstrap = mc12::bmcweb::isBootstrapUser(username);
++        if ((mc12::bmcweb::isReservedUser(username) && !bootstrap) ||
++            bootstrap != mc12Identity.has_value() ||
++            (bootstrap && sessionType != SessionType::Basic &&
++             sessionType != SessionType::Session))
++        {
++            return nullptr;
++        }
+         // Only need csrf tokens for cookie based auth, token doesn't matter
+         std::string sessionToken =
+             bmcweb::getRandomIdOfLength(sessionTokenSize);
+@@ -290,12 +314,13 @@
+             sessionType,
+             false,
+             isConfigureSelfOnly,
+-            "",
+-            {}});
++            bootstrap ? "priv-operator" : "",
++            bootstrap ? std::vector<std::string>{"redfish"} :
++                        std::vector<std::string>{},
++            std::move(mc12Identity)});
+         auto it = authTokens.emplace(sessionToken, session);
+         // Only need to write to disk if session isn't about to be destroyed.
+-        needWrite = sessionType != SessionType::Basic &&
+-                    sessionType != SessionType::MutualTLS;
++        needWrite = needWrite || session->isPersistent();
+         return it.first->second;
+     }
+ 
+@@ -334,8 +359,8 @@
+ 
+     void removeSession(const std::shared_ptr<UserSession>& session)
+     {
++        needWrite = needWrite || session->isPersistent();
+         authTokens.erase(session->sessionToken);
+-        needWrite = true;
+     }
+ 
+     std::vector<std::string> getAllUniqueIds()
+@@ -368,6 +393,7 @@
+ 
+     std::vector<std::shared_ptr<UserSession>> getSessions()
+     {
++        applySessionTimeouts();
+         std::vector<std::shared_ptr<UserSession>> sessions;
+         sessions.reserve(authTokens.size());
+         for (auto& session : authTokens)
+@@ -443,6 +469,11 @@
+ 
+     void applySessionTimeouts()
+     {
++        // Revocation is checked on every access, not just the idle timer tick.
++        // RAM identities must never make the persistent store dirty.
++        std::erase_if(authTokens, [](const auto& entry) {
++            return !mc12::bmcweb::isCurrentSession(*entry.second);
++        });
+         auto timeNow = std::chrono::steady_clock::now();
+         if (timeNow - lastTimeoutUpdate > std::chrono::seconds(1))
+         {
+@@ -453,9 +484,9 @@
+                 if (timeNow - authTokensIt->second->lastUpdated >=
+                     timeoutInSeconds)
+                 {
++                    needWrite =
++                        needWrite || authTokensIt->second->isPersistent();
+                     authTokensIt = authTokens.erase(authTokensIt);
+-
+-                    needWrite = true;
+                 }
+                 else
+                 {
+diff --git a/meson.build b/meson.build
+--- a/meson.build
++++ b/meson.build
+@@ -265,6 +265,13 @@
+     default_options: ['warning_level=0', 'werror=false'],
+ )
+ bmcweb_dependencies += openssl
++
++if get_option('mc12-host-interface').allowed()
++    if not cxx.has_header('mc12/host_interface.hpp')
++        error('mc12-host-interface requires the board shared header')
++    endif
++    add_project_arguments('-DBMCWEB_MC12_HOST_INTERFACE_ENABLED', language: 'cpp')
++endif
+ 
+ if get_option('http-zstd').allowed()
+     zstd = dependency('libzstd', required: get_option('http-zstd').enabled())
+diff --git a/meson.options b/meson.options
+--- a/meson.options
++++ b/meson.options
+@@ -1,3 +1,11 @@
++# BMCWEB_MC12_HOST_INTERFACE
++option(
++    'mc12-host-interface',
++    type: 'feature',
++    value: 'disabled',
++    description: 'Enable MC12 bring-up RAM-only host-interface credentials',
++)
++
+ # BMCWEB_KVM
+ option(
+     'kvm',
+diff --git a/redfish-core/include/privileges.hpp b/redfish-core/include/privileges.hpp
+--- a/redfish-core/include/privileges.hpp
++++ b/redfish-core/include/privileges.hpp
+@@ -208,6 +208,10 @@
+ {
+     // default to no access
+     Privileges privs;
++    if (!mc12::bmcweb::isCurrentSession(session))
++    {
++        return privs;
++    }
+ 
+     // Check if user is member of hostconsole group
+     for (const auto& userGroup : session.userGroups)
+diff --git a/redfish-core/include/query.hpp b/redfish-core/include/query.hpp
+--- a/redfish-core/include/query.hpp
++++ b/redfish-core/include/query.hpp
+@@ -92,6 +92,8 @@
+ 
+     // New request has the same credentials as the old request
+     getReq->session = req.session;
++    getReq->ipAddress = req.ipAddress;
++    getReq->localAddress = req.localAddress;
+ 
+     // Construct a new response object to fill in, and check the hash of before
+     // we modify the Resource.
+diff --git a/redfish-core/include/utils/query_param.hpp b/redfish-core/include/utils/query_param.hpp
+--- a/redfish-core/include/utils/query_param.hpp
++++ b/redfish-core/include/utils/query_param.hpp
+@@ -843,6 +843,8 @@
+             }
+             // Share the session from the original request
+             newReq->session = req.session;
++            newReq->ipAddress = req.ipAddress;
++            newReq->localAddress = req.localAddress;
+ 
+             auto asyncResp = std::make_shared<bmcweb::AsyncResp>();
+             BMCWEB_LOG_DEBUG("setting completion handler on {}",
+diff --git a/redfish-core/lib/account_service.hpp b/redfish-core/lib/account_service.hpp
+--- a/redfish-core/lib/account_service.hpp
++++ b/redfish-core/lib/account_service.hpp
+@@ -15,6 +15,7 @@
+ #include "http_request.hpp"
+ #include "http_response.hpp"
+ #include "logging.hpp"
++#include "mc12_bios_access.hpp"
+ #include "pam_authenticate.hpp"
+ #include "persistent_data.hpp"
+ #include "privileges.hpp"
+@@ -1454,6 +1455,9 @@
+     json["Name"] = "Account Service";
+     json["Description"] = "Account Service";
+     json["ServiceEnabled"] = true;
++#ifdef BMCWEB_MC12_HOST_INTERFACE_ENABLED
++    mc12_policy::getPolicy(asyncResp);
++#endif
+     json["MaxPasswordLength"] = 20;
+     json["Accounts"]["@odata.id"] = "/redfish/v1/AccountService/Accounts";
+     json["Roles"]["@odata.id"] = "/redfish/v1/AccountService/Roles";
+@@ -1643,6 +1647,9 @@
+     LdapPatchParams activeDirectoryObject;
+     AuthMethods auth;
+     std::optional<std::string> httpBasicAuth;
++#ifdef BMCWEB_MC12_HOST_INTERFACE_ENABLED
++    std::optional<bool> automaticBiosAccess;
++#endif
+ 
+     if (!json_util::readJsonPatch(                                         //
+             req, asyncResp->res,                                           //
+@@ -1685,6 +1692,9 @@
+             certificateMappingAttribute,                                   //
+             "MultiFactorAuth/ClientCertificate/RespondToUnauthenticatedClients",
+             respondToUnauthenticatedClients,                               //
++#ifdef BMCWEB_MC12_HOST_INTERFACE_ENABLED
++            "Oem/Gigabyte/AutomaticBiosAccess", automaticBiosAccess,
++#endif
+             "Oem/OpenBMC/AuthMethods/BasicAuth", auth.basicAuth,           //
+             "Oem/OpenBMC/AuthMethods/Cookie", auth.cookie,                 //
+             "Oem/OpenBMC/AuthMethods/SessionToken", auth.sessionToken,     //
+@@ -1712,6 +1722,14 @@
+             return;
+         }
+     }
++
++#ifdef BMCWEB_MC12_HOST_INTERFACE_ENABLED
++    if (automaticBiosAccess)
++    {
++        mc12_policy::setPolicy(asyncResp, *automaticBiosAccess);
++        return;
++    }
++#endif
+ 
+     if (respondToUnauthenticatedClients)
+     {
+@@ -2485,6 +2503,9 @@
+ 
+ inline void requestAccountServiceRoutes(App& app)
+ {
++#ifdef BMCWEB_MC12_HOST_INTERFACE_ENABLED
++    mc12_policy::requestSnapshotRoute(app);
++#endif
+     BMCWEB_ROUTE(app, "/redfish/v1/AccountService/")
+         .privileges(redfish::privileges::headAccountService)
+         .methods(boost::beast::http::verb::head)(
+diff --git a/redfish-core/lib/mc12_bios_access.hpp b/redfish-core/lib/mc12_bios_access.hpp
+new file mode 100644
+--- /dev/null
++++ b/redfish-core/lib/mc12_bios_access.hpp
+@@ -0,0 +1,117 @@
++// SPDX-License-Identifier: Apache-2.0
++#pragma once
++
++#include "bmcweb_config.h"
++
++#ifdef BMCWEB_MC12_HOST_INTERFACE_ENABLED
++#include "app.hpp"
++#include "async_resp.hpp"
++#include "dbus_utility.hpp"
++#include "error_messages.hpp"
++#include "http_request.hpp"
++#include "mc12_host_interface.hpp"
++#include "utils/json_utils.hpp"
++
++#include <boost/beast/http/status.hpp>
++#include <boost/beast/http/verb.hpp>
++#include <mc12/host_interface.hpp>
++
++#include <memory>
++#include <optional>
++#include <string>
++#include <variant>
++
++namespace redfish::mc12_policy
++{
++inline constexpr const char* settingsService = "xyz.openbmc_project.Settings";
++inline constexpr const char* policyPath =
++    "/xyz/openbmc_project/control/host0/automatic_bios_access";
++inline constexpr const char* policyInterface = "xyz.openbmc_project.Object.Enable";
++inline constexpr const char* ownerService = "xyz.openbmc_project.Ipmi.Host";
++inline constexpr const char* ownerPath = "/xyz/openbmc_project/mc12/host_interface";
++inline constexpr const char* ownerInterface = "xyz.openbmc_project.MC12.HostInterface";
++
++inline void getPolicy(const std::shared_ptr<bmcweb::AsyncResp>& asyncResp)
++{
++    dbus::utility::getProperty<bool>(settingsService, policyPath, policyInterface,
++        "Enabled", [asyncResp](const boost::system::error_code& ec, bool enabled) {
++            if (ec)
++            {
++                messages::internalError(asyncResp->res);
++                return;
++            }
++            asyncResp->res.jsonValue["Oem"]["Gigabyte"]["AutomaticBiosAccess"] = enabled;
++        });
++}
++
++inline void setPolicy(const std::shared_ptr<bmcweb::AsyncResp>& asyncResp,
++                       bool enabled)
++{
++    dbus::utility::async_method_call(asyncResp,
++        [asyncResp, enabled](const boost::system::error_code& ec) {
++            if (ec)
++            {
++                messages::internalError(asyncResp->res);
++                return;
++            }
++            // Wait for the RAM owner to acknowledge revocation, not merely
++            // for persistent policy storage. An absent/dead owner already
++            // invalidates every credential and token through its flock.
++            dbus::utility::async_method_call(asyncResp,
++                [asyncResp, enabled](const boost::system::error_code& error,
++                                     bool applied) {
++                    const auto state = mc12::hostif::readState();
++                    if (state && (error || !applied) &&
++                        (state->enabled != enabled ||
++                         (!enabled && state->firmware.has_value())))
++                    {
++                        messages::internalError(asyncResp->res);
++                    }
++                }, ownerService, ownerPath, ownerInterface, "RefreshPolicy");
++        }, settingsService, policyPath, "org.freedesktop.DBus.Properties", "Set",
++        policyInterface, "Enabled", std::variant<bool>(enabled));
++}
++
++inline void handleSnapshotPatch(
++    const crow::Request& req,
++    const std::shared_ptr<bmcweb::AsyncResp>& asyncResp)
++{
++    if (req.session == nullptr || req.session->username != "HostAutoFW" ||
++        !mc12::bmcweb::validateSession(*req.session, req.localAddress, req.ipAddress) ||
++        !req.session->mc12Identity)
++    {
++        asyncResp->res.result(boost::beast::http::status::unauthorized);
++        return;
++    }
++    bool snapshot = false;
++    if (!json_util::readJsonPatch(req, asyncResp->res, "Snapshot", snapshot))
++    {
++        return;
++    }
++    // Stock's Snapshot control also sets BIOSInventoryTransferComplete. This
++    // implementation has no Redis snapshots: only the RAM lifecycle changes.
++    dbus::utility::async_method_call(asyncResp,
++        [asyncResp](const boost::system::error_code& ec, bool accepted) {
++            if (ec)
++            {
++                messages::serviceTemporarilyUnavailable(asyncResp->res, "1");
++                return;
++            }
++            if (!accepted)
++            {
++                asyncResp->res.result(boost::beast::http::status::unauthorized);
++                return;
++            }
++            asyncResp->res.result(boost::beast::http::status::no_content);
++        }, ownerService, ownerPath, ownerInterface, "SetInventoryTransferComplete",
++        snapshot, req.session->mc12Identity->generation);
++}
++
++inline void requestSnapshotRoute(crow::App& app)
++{
++    BMCWEB_ROUTE(app, "/redfish/v1/oem/ami/configuredbsnapshot/")
++        .privileges({{"ConfigureComponents"}})
++        .methods(boost::beast::http::verb::patch)(handleSnapshotPatch);
++}
++} // namespace redfish::mc12_policy
++#endif
+diff --git a/redfish-core/lib/redfish_sessions.hpp b/redfish-core/lib/redfish_sessions.hpp
+--- a/redfish-core/lib/redfish_sessions.hpp
++++ b/redfish-core/lib/redfish_sessions.hpp
+@@ -199,6 +199,14 @@
+     const crow::Request& req, const std::string& username,
+     std::shared_ptr<persistent_data::UserSession>& session)
+ {
++    if (mc12::bmcweb::isReservedUser(username) &&
++        !mc12::bmcweb::validateSession(*session, req.localAddress, req.ipAddress))
++    {
++        persistent_data::SessionStore::getInstance().removeSession(session);
++        asyncResp->res.result(boost::beast::http::status::unauthorized);
++        return;
++    }
++
+     // When session is created by webui-vue give it session cookies as a
+     // non-standard Redfish extension. This is needed for authentication for
+     // WebSockets-based functionality.
+@@ -220,6 +228,12 @@
+             "/redfish/v1/AccountService/Accounts/{}", session->username);
+         messages::addMessageToJsonRoot(asyncResp->res.jsonValue,
+                                        messages::passwordChangeRequired(url));
++    }
++
++    if (mc12::bmcweb::isReservedUser(username))
++    {
++        fillSessionObject(asyncResp->res, *session);
++        return;
+     }
+ 
+     crow::getUserInfo(asyncResp, username, session, [asyncResp, session]() {
+@@ -265,6 +279,30 @@
+         return;
+     }
+ 
++    if (mc12::bmcweb::isReservedUser(username))
++    {
++        auto identity = mc12::bmcweb::authenticate(
++            req.localAddress, req.ipAddress, username, password);
++        if (!identity)
++        {
++            messages::resourceAtUriUnauthorized(asyncResp->res, req.url(),
++                                                "Invalid username or password");
++            return;
++        }
++        auto session =
++            persistent_data::SessionStore::getInstance().generateUserSession(
++                username, req.ipAddress, clientId,
++                persistent_data::SessionType::Session, false,
++                std::move(identity));
++        if (session == nullptr)
++        {
++            messages::internalError(asyncResp->res);
++            return;
++        }
++        processAfterSessionCreation(asyncResp, req, username, session);
++        return;
++    }
++
+     int pamrc = pamAuthenticateUser(username, password, token);
+     bool isConfigureSelfOnly = pamrc == PAM_NEW_AUTHTOK_REQD;
+     if ((pamrc != PAM_SUCCESS) && !isConfigureSelfOnly)
+diff --git a/test/include/mc12_host_interface_test.cpp b/test/include/mc12_host_interface_test.cpp
+new file mode 100644
+--- /dev/null
++++ b/test/include/mc12_host_interface_test.cpp
+@@ -0,0 +1,382 @@
++// SPDX-License-Identifier: Apache-2.0
++#include "authentication.hpp"
++#include "dbus_privileges.hpp"
++#include "http_request.hpp"
++#include "mc12_host_interface.hpp"
++#include "redfish_sessions.hpp"
++#include "sessions.hpp"
++#include "utility.hpp"
++
++#include <boost/asio/ip/address.hpp>
++#include <boost/beast/http/fields.hpp>
++#include <boost/beast/http/status.hpp>
++#include <boost/beast/http/verb.hpp>
++#include <nlohmann/json.hpp>
++
++#ifdef BMCWEB_MC12_HOST_INTERFACE_ENABLED
++#include <fcntl.h>
++#include <sched.h>
++#include <sys/mount.h>
++#include <sys/stat.h>
++#include <unistd.h>
++#endif
++
++#include <chrono>
++#include <memory>
++#include <optional>
++#include <string>
++#include <string_view>
++#include <utility>
++#include <vector>
++
++#include <gtest/gtest.h>
++
++namespace
++{
++using boost::asio::ip::make_address;
++using persistent_data::SessionStore;
++using persistent_data::SessionType;
++using mc12::bmcweb::Identity;
++
++class Mc12HostInterface : public testing::Test
++{
++  protected:
++    void SetUp() override
++    {
++        SessionStore::getInstance().authTokens.clear();
++        SessionStore::getInstance().needWrite = false;
++    }
++    void TearDown() override
++    {
++        SessionStore::getInstance().authTokens.clear();
++        SessionStore::getInstance().needWrite = false;
++    }
++};
++
++TEST_F(Mc12HostInterface, OnlyExactIpv4SocketOriginIsAccepted)
++{
++    const auto local = make_address("169.254.0.17");
++    const auto peer = make_address("169.254.0.1");
++    EXPECT_TRUE(mc12::bmcweb::isSocketOrigin(local, peer));
++    EXPECT_TRUE(mc12::bmcweb::isSocketOrigin(local, make_address("169.254.255.254")));
++    for (std::string_view address : {"0.0.0.0", "127.0.0.1", "192.168.1.17",
++                                     "169.254.0.18", "::ffff:169.254.0.17", "::1"})
++    {
++        EXPECT_FALSE(mc12::bmcweb::isSocketOrigin(make_address(address), peer));
++    }
++    for (std::string_view address : {"0.0.0.0", "127.0.0.1", "192.168.1.1",
++                                     "169.253.255.255", "169.255.0.1",
++                                     "::ffff:169.254.0.1", "fe80::1", "::1"})
++    {
++        EXPECT_FALSE(mc12::bmcweb::isSocketOrigin(local, make_address(address)));
++    }
++}
++
++TEST_F(Mc12HostInterface, ReservedNamesCannotBecomeNormalOrTlsSessions)
++{
++    auto& store = SessionStore::getInstance();
++    for (std::string_view username : {"HostAutoFW", "HostAutoOS"})
++    {
++        for (SessionType type : {SessionType::Basic, SessionType::Session,
++                                 SessionType::Cookie, SessionType::MutualTLS})
++        {
++            EXPECT_EQ(store.generateUserSession(username, make_address("169.254.0.1"),
++                                                 std::nullopt, type), nullptr);
++        }
++        if (username == "HostAutoOS")
++        {
++            for (SessionType type : {SessionType::Basic, SessionType::Session})
++            {
++                EXPECT_EQ(store.generateUserSession(
++                    username, make_address("169.254.0.1"), std::nullopt, type,
++                    false, Identity{"owner", "generation"}), nullptr);
++            }
++        }
++        EXPECT_EQ(store.generateUserSession(username, make_address("169.254.0.1"),
++                                             std::nullopt, SessionType::MutualTLS,
++                                             false, Identity{"owner", "generation"}), nullptr);
++        nlohmann::json::object_t saved{
++            {"unique_id", "id"}, {"session_token", "token"},
++            {"csrf_token", "csrf"}, {"username", username}};
++        EXPECT_EQ(persistent_data::UserSession::fromJson(saved), nullptr);
++    }
++    EXPECT_FALSE(store.needsWrite());
++}
++
++TEST_F(Mc12HostInterface, RamSessionCreationAndRemovalNeverDirtyDisk)
++{
++    auto& store = SessionStore::getInstance();
++    auto session = store.generateUserSession(
++        "HostAutoFW", make_address("169.254.0.1"), std::nullopt,
++        SessionType::Session, false, Identity{"owner", "generation"});
++    ASSERT_NE(session, nullptr);
++    EXPECT_EQ(session->userRole, "priv-operator");
++    EXPECT_EQ(session->userGroups, std::vector<std::string>{"redfish"});
++    EXPECT_FALSE(session->isConfigureSelfOnly);
++    EXPECT_FALSE(session->isPersistent());
++    EXPECT_FALSE(store.needsWrite());
++    store.removeSession(session);
++    EXPECT_FALSE(store.needsWrite());
++    store.needWrite = true;
++    session = store.generateUserSession(
++        "HostAutoFW", make_address("169.254.0.1"), std::nullopt,
++        SessionType::Basic, false, Identity{"owner", "generation"});
++    ASSERT_NE(session, nullptr);
++    EXPECT_TRUE(store.needsWrite());
++    store.removeSession(session);
++    EXPECT_TRUE(store.needsWrite());
++}
++
++TEST_F(Mc12HostInterface, InvalidOwnerSessionsArePrunedWithoutDirtyWrites)
++{
++    auto& store = SessionStore::getInstance();
++    auto session = store.generateUserSession(
++        "HostAutoFW", make_address("169.254.0.1"), std::nullopt,
++        SessionType::Session, false, Identity{});
++    ASSERT_NE(session, nullptr);
++    store.lastTimeoutUpdate = std::chrono::steady_clock::now();
++    EXPECT_EQ(store.loginSessionByToken(session->sessionToken), nullptr);
++    EXPECT_EQ(store.getSessionByUid(session->uniqueId), nullptr);
++    EXPECT_TRUE(store.getAllUniqueIds().empty());
++    EXPECT_FALSE(store.needsWrite());
++    persistent_data::UserSession forged;
++    forged.username = "HostAutoFW";
++    forged.userRole = "priv-admin";
++    EXPECT_FALSE(mc12::bmcweb::isCurrentSession(forged));
++    EXPECT_FALSE(redfish::getUserPrivileges(forged).isSupersetOf({"Login"}));
++}
++
++TEST_F(Mc12HostInterface, NormalSessionPersistenceIsUnchanged)
++{
++    auto& store = SessionStore::getInstance();
++    auto session = store.generateUserSession(
++        "ordinary-user", make_address("192.168.1.1"), std::nullopt,
++        SessionType::Session);
++    ASSERT_NE(session, nullptr);
++    EXPECT_TRUE(session->isPersistent());
++    EXPECT_TRUE(store.needsWrite());
++    EXPECT_TRUE(mc12::bmcweb::validateSession(
++        *session, make_address("192.168.1.17"), make_address("192.168.1.1")));
++    store.needWrite = false;
++    store.removeSession(session);
++    EXPECT_TRUE(store.needsWrite());
++}
++
++#ifdef BMCWEB_MC12_HOST_INTERFACE_ENABLED
++TEST_F(Mc12HostInterface, PolicyGenerationOwnerAndRemovalRevokeFirmwareIdentity)
++{
++    mc12::hostif::State state;
++    state.enabled = true;
++    state.owner = "owner-one";
++    state.firmware = mc12::hostif::Credential{"salt", "digest", "firmware-one"};
++    const Identity fw{state.owner, state.firmware->generation};
++    EXPECT_TRUE(mc12::bmcweb::isCurrent("HostAutoFW", fw, state));
++    EXPECT_FALSE(mc12::bmcweb::isCurrent("HostAutoOS", fw, state));
++    state.enabled = false;
++    EXPECT_FALSE(mc12::bmcweb::isCurrent("HostAutoFW", fw, state));
++    state.enabled = true;
++    state.firmware->generation = "firmware-two";
++    EXPECT_FALSE(mc12::bmcweb::isCurrent("HostAutoFW", fw, state));
++    state.firmware = mc12::hostif::Credential{"salt", "digest", fw.generation};
++    state.owner = "owner-two";
++    EXPECT_FALSE(mc12::bmcweb::isCurrent("HostAutoFW", fw, state));
++    state.owner = fw.owner;
++    state.firmware.reset();
++    EXPECT_FALSE(mc12::bmcweb::isCurrent("HostAutoFW", fw, state));
++}
++
++// Exercise the real fixed /run API only inside a private mount namespace.
++// Unprivileged unit-test runners skip this one integration test safely.
++class PrivateRun
++{
++  public:
++    bool initialize()
++    {
++        if (geteuid() != 0 || unshare(CLONE_NEWNS) != 0 ||
++            mount(nullptr, "/", nullptr, MS_REC | MS_PRIVATE, nullptr) != 0)
++        {
++            return false;
++        }
++        mounted = mount("tmpfs", "/run", "tmpfs", MS_NOSUID | MS_NODEV,
++                        "mode=0755,size=1m") == 0;
++        return mounted;
++    }
++    ~PrivateRun()
++    {
++        if (mounted)
++        {
++            umount2("/run", MNT_DETACH);
++        }
++    }
++  private:
++    bool mounted = false;
++};
++
++TEST_F(Mc12HostInterface, LiveBasicSessionServiceAndRevocation)
++{
++    PrivateRun privateRun;
++    if (!privateRun.initialize())
++    {
++        GTEST_SKIP() << "Requires Linux root with CAP_SYS_ADMIN for private tmpfs /run";
++    }
++    const auto local = make_address("169.254.0.17");
++    const auto peer = make_address("169.254.0.1");
++    constexpr const char* marker = "/run/mc12-host-interface-firewall.ready";
++    EXPECT_FALSE(mc12::bmcweb::isAllowedOrigin(local, peer));
++    int markerFd = open(marker, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
++    ASSERT_GE(markerFd, 0);
++    ASSERT_EQ(close(markerFd), 0);
++    ASSERT_TRUE(mc12::bmcweb::isAllowedOrigin(local, peer));
++    ASSERT_EQ(chmod(marker, 0666), 0);
++    EXPECT_FALSE(mc12::bmcweb::isAllowedOrigin(local, peer));
++    ASSERT_EQ(unlink(marker), 0);
++    ASSERT_EQ(symlink("/etc/passwd", marker), 0);
++    EXPECT_FALSE(mc12::bmcweb::isAllowedOrigin(local, peer));
++    ASSERT_EQ(unlink(marker), 0);
++    markerFd = open(marker, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
++    ASSERT_GE(markerFd, 0);
++    ASSERT_EQ(close(markerFd), 0);
++    auto owner = std::make_unique<mc12::hostif::Store>();
++    ASSERT_TRUE(owner->initialize());
++    auto credential = mc12::hostif::makeCredential("AlphaPass123");
++    ASSERT_TRUE(credential);
++    auto state = owner->state();
++    state.enabled = true;
++    state.firmware = *credential;
++    ASSERT_TRUE(owner->publish(state));
++    const std::string basic = "Basic " + crow::utility::base64encode(
++        "HostAutoFW:AlphaPass123");
++    EXPECT_EQ(crow::authentication::performBasicAuth(
++        peer, "Basic " + crow::utility::base64encode("HostAutoFW:wrong"), local), nullptr);
++    EXPECT_EQ(crow::authentication::performBasicAuth(
++        peer, basic, make_address("192.168.1.17")), nullptr);
++    EXPECT_EQ(mc12::bmcweb::authenticate(
++        local, peer, "HostAutoOS", "AlphaPass123"), std::nullopt);
++    auto basicSession = crow::authentication::performBasicAuth(peer, basic, local);
++    ASSERT_NE(basicSession, nullptr);
++    EXPECT_EQ(basicSession->userRole, "priv-operator");
++    EXPECT_FALSE(SessionStore::getInstance().needsWrite());
++
++    crow::App app;
++    crow::Request request;
++    ASSERT_TRUE(request.target("/redfish/v1/SessionService/Sessions"));
++    request.method(boost::beast::http::verb::post);
++    request.ipAddress = peer;
++    request.localAddress = local;
++    request.addHeader("Content-Type", "application/json");
++    request.req.body() = bmcweb::HttpBody::value_type(
++        R"({"UserName":"HostAutoFW","Password":"AlphaPass123"})");
++    auto response = std::make_shared<bmcweb::AsyncResp>();
++    redfish::handleSessionCollectionPost(app, request, response);
++    ASSERT_EQ(response->res.result(), boost::beast::http::status::created);
++    std::string token(response->res.getHeaderValue("X-Auth-Token"));
++    ASSERT_FALSE(token.empty());
++    auto session = SessionStore::getInstance().loginSessionByToken(token);
++    ASSERT_NE(session, nullptr);
++    EXPECT_EQ(session->userRole, "priv-operator");
++    EXPECT_FALSE(SessionStore::getInstance().needsWrite());
++    auto expiring = SessionStore::getInstance().generateUserSession(
++        "HostAutoFW", peer, std::nullopt, SessionType::Session, false,
++        session->mc12Identity);
++    ASSERT_NE(expiring, nullptr);
++    expiring->lastUpdated -= std::chrono::hours(1);
++    SessionStore::getInstance().lastTimeoutUpdate -= std::chrono::seconds(2);
++    EXPECT_EQ(SessionStore::getInstance().loginSessionByToken(expiring->sessionToken), nullptr);
++    EXPECT_FALSE(SessionStore::getInstance().needsWrite());
++    EXPECT_TRUE(redfish::getUserPrivileges(*session).isSupersetOf({"ConfigureComponents"}));
++    EXPECT_FALSE(redfish::getUserPrivileges(*session).isSupersetOf({"ConfigureUsers"}));
++
++    boost::beast::http::request_header<> headers;
++    headers.set("X-Auth-Token", token);
++    crow::Response authResponse;
++    EXPECT_EQ(crow::authentication::authenticate(
++        peer, authResponse, boost::beast::http::verb::get, headers, nullptr, local), session);
++    EXPECT_EQ(crow::authentication::authenticate(
++        peer, authResponse, boost::beast::http::verb::get, headers, nullptr,
++        make_address("192.168.1.17")), nullptr);
++    headers.erase("X-Auth-Token");
++    headers.set("Cookie", "BMCWEB-SESSION=" + token);
++    EXPECT_EQ(crow::authentication::authenticate(
++        peer, authResponse, boost::beast::http::verb::get, headers, nullptr, local), session);
++    EXPECT_EQ(crow::authentication::performTLSAuth(authResponse, session), nullptr);
++
++    request.localAddress = make_address("192.168.1.17");
++    request.addHeader("X-Forwarded-For", "169.254.0.1");
++    request.addHeader("Forwarded", "for=169.254.0.1;host=169.254.0.17");
++    auto denied = std::make_shared<bmcweb::AsyncResp>();
++    redfish::handleSessionCollectionPost(app, request, denied);
++    EXPECT_EQ(denied->res.result(), boost::beast::http::status::unauthorized);
++
++    state = owner->state();
++    state.firmware = mc12::hostif::makeCredential("new-password");
++    ASSERT_TRUE(state.firmware);
++    ASSERT_TRUE(owner->publish(state));
++    EXPECT_EQ(SessionStore::getInstance().loginSessionByToken(token), nullptr);
++    EXPECT_EQ(crow::authentication::performBasicAuth(peer, basic, local), nullptr);
++    EXPECT_FALSE(SessionStore::getInstance().needsWrite());
++    auto current = crow::authentication::performBasicAuth(
++        peer, "Basic " + crow::utility::base64encode("HostAutoFW:new-password"), local);
++    ASSERT_NE(current, nullptr);
++    state = owner->state();
++    state.firmware.reset();
++    ASSERT_TRUE(owner->publish(state));
++    EXPECT_FALSE(mc12::bmcweb::validateSession(*current, local, peer));
++    state.firmware = mc12::hostif::makeCredential("RestartPW123");
++    ASSERT_TRUE(state.firmware);
++    ASSERT_TRUE(owner->publish(state));
++    current = crow::authentication::performBasicAuth(
++        peer, "Basic " + crow::utility::base64encode("HostAutoFW:RestartPW123"), local);
++    ASSERT_NE(current, nullptr);
++    state = owner->state();
++    state.enabled = false;
++    ASSERT_TRUE(owner->publish(state));
++    EXPECT_FALSE(mc12::bmcweb::validateSession(*current, local, peer));
++    EXPECT_EQ(SessionStore::getInstance().loginSessionByToken(current->sessionToken), nullptr);
++    EXPECT_EQ(crow::authentication::performBasicAuth(
++        peer, "Basic " + crow::utility::base64encode("HostAutoFW:RestartPW123"), local), nullptr);
++    state.enabled = true;
++    state.firmware = mc12::hostif::makeCredential("FinalPass123");
++    ASSERT_TRUE(state.firmware);
++    ASSERT_TRUE(owner->publish(state));
++    current = crow::authentication::performBasicAuth(
++        peer, "Basic " + crow::utility::base64encode("HostAutoFW:FinalPass123"), local);
++    ASSERT_NE(current, nullptr);
++    owner.reset();
++    EXPECT_FALSE(mc12::bmcweb::validateSession(*current, local, peer));
++    EXPECT_EQ(SessionStore::getInstance().loginSessionByToken(current->sessionToken), nullptr);
++    EXPECT_FALSE(SessionStore::getInstance().needsWrite());
++}
++
++TEST_F(Mc12HostInterface, UnsafeOrMalformedVerifierStateCannotAuthenticate)
++{
++    PrivateRun privateRun;
++    if (!privateRun.initialize())
++    {
++        GTEST_SKIP() << "Requires Linux root with CAP_SYS_ADMIN for private tmpfs /run";
++    }
++    mc12::hostif::Store owner;
++    ASSERT_TRUE(owner.initialize());
++    auto state = owner.state();
++    state.enabled = true;
++    state.firmware = mc12::hostif::makeCredential("AlphaPass123");
++    ASSERT_TRUE(state.firmware);
++    ASSERT_TRUE(owner.publish(state));
++    ASSERT_TRUE(mc12::hostif::readState());
++    constexpr const char* path = "/run/mc12-host-interface/state.json";
++    ASSERT_EQ(chmod(path, 0644), 0);
++    EXPECT_FALSE(mc12::hostif::readState());
++    ASSERT_EQ(chmod(path, 0600), 0);
++    int fd = open(path, O_WRONLY | O_TRUNC | O_NOFOLLOW);
++    ASSERT_GE(fd, 0);
++    constexpr std::string_view malformed = R"({"version":"wrong-type"})";
++    ASSERT_EQ(write(fd, malformed.data(), malformed.size()),
++              static_cast<ssize_t>(malformed.size()));
++    ASSERT_EQ(close(fd), 0);
++    EXPECT_NO_THROW(EXPECT_FALSE(mc12::hostif::readState()));
++    ASSERT_TRUE(owner.publish(state));
++    ASSERT_EQ(unlink(path), 0);
++    ASSERT_EQ(symlink("/etc/passwd", path), 0);
++    EXPECT_FALSE(mc12::hostif::readState());
++}
++#endif
++} // namespace
+diff --git a/test/meson.build b/test/meson.build
+--- a/test/meson.build
++++ b/test/meson.build
+@@ -20,6 +20,7 @@
+     'include/http_utility_test.cpp',
+     'include/human_sort_test.cpp',
+     'include/json_html_serializer_test.cpp',
++    'include/mc12_host_interface_test.cpp',
+     'include/multipart_test.cpp',
+     'include/ossl_random_test.cpp',
+     'include/security_headers_test.cpp',

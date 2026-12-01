@@ -8,6 +8,8 @@ do
 done
 }
 
+SRC_URI:append:df-mc12-le0-bringup = " file://linux-aspeed/mc12-host-interface-firewall.cfg"
+
 SRC_URI:append = " \
         file://linux-aspeed/gigabyte-mc12-le0.dts \
         file://linux-aspeed/mc12-le0.cfg \

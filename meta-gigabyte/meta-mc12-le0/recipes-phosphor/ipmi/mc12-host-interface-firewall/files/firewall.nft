@@ -1,0 +1,6 @@
+# nft applies this complete batch atomically, including on service restart.
+add table inet mc12_host_interface
+flush table inet mc12_host_interface
+add chain inet mc12_host_interface input { type filter hook input priority -10; policy accept; }
+# The fixed internal IPv4 address must never be reachable through a LAN NIC.
+add rule inet mc12_host_interface input ip daddr 169.254.0.17 iifname != "usb0" drop
